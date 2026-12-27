@@ -1,0 +1,89 @@
+# Maintainer: IrisPick contributors
+pkgname=irispick-git
+pkgver=1.0.0.r0.g0000000
+pkgrel=1
+pkgdesc='HDR screenshot, annotation, OCR and floating pin tool for Wayland'
+arch=('x86_64' 'aarch64')
+url='https://github.com/ryans233/IrisPick'
+license=('MIT')
+depends=(
+  'gcc-libs'
+  'glibc'
+  'wayland'
+  'libxkbcommon'
+  'vulkan-icd-loader'
+  'fontconfig'
+  'hicolor-icon-theme'
+)
+makedepends=(
+  'git'
+  'cargo'
+  'python'
+)
+optdepends=(
+  'xdg-desktop-portal: Portal capture fallback and global shortcuts'
+  'gst-plugin-pipewire: PipeWire ScreenCast portal capture fallback'
+  'gst-plugins-base: PipeWire ScreenCast portal capture fallback'
+  'gst-plugins-good: PipeWire ScreenCast portal capture fallback'
+  'noto-fonts-cjk: CJK font rendering'
+)
+provides=('irispick')
+conflicts=('irispick')
+options=('!lto')
+source=("git+${url}.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "${srcdir}/IrisPick"
+  git describe --long --tags --abbrev=7 2>/dev/null \
+    | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g' \
+    || printf '1.0.0.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  cd "${srcdir}/IrisPick"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+  python scripts/fetch-ocr-models.py --dest ocr-models/ppocrv6-small
+}
+
+build() {
+  cd "${srcdir}/IrisPick"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release -p irispick
+}
+
+check() {
+  cd "${srcdir}/IrisPick"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen -p iris-core -p iris-config -p iris-platform-linux
+}
+
+package() {
+  cd "${srcdir}/IrisPick"
+  install -Dm755 target/release/irispick "${pkgdir}/usr/bin/irispick"
+  install -Dm644 crates/iris-platform-linux/assets/irispick.service \
+    "${pkgdir}/usr/lib/systemd/user/irispick.service"
+  install -Dm644 crates/iris-platform-linux/assets/io.github.irispick.IrisPick.desktop \
+    "${pkgdir}/usr/share/applications/io.github.irispick.IrisPick.desktop"
+  install -Dm644 crates/iris-platform-linux/assets/tray-template@2x.png \
+    "${pkgdir}/usr/share/icons/hicolor/36x36/apps/io.github.irispick.IrisPick.png"
+  install -Dm644 crates/iris-platform-linux/assets/tray-template@2x.png \
+    "${pkgdir}/usr/share/pixmaps/io.github.irispick.IrisPick.png"
+
+  local ocr_dir="${pkgdir}/usr/share/irispick/ocr/ppocrv6-small"
+  install -Dm644 ocr-models/ppocrv6-small/det.onnx "${ocr_dir}/det.onnx"
+  install -Dm644 ocr-models/ppocrv6-small/rec.onnx "${ocr_dir}/rec.onnx"
+  install -Dm644 ocr-models/ppocrv6-small/dict.txt "${ocr_dir}/dict.txt"
+  if [ -f ocr-models/ppocrv6-small/PaddleOCR-LICENSE.txt ]; then
+    install -Dm644 ocr-models/ppocrv6-small/PaddleOCR-LICENSE.txt \
+      "${ocr_dir}/PaddleOCR-LICENSE.txt"
+  fi
+
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 CREDIT.md "${pkgdir}/usr/share/licenses/${pkgname}/CREDIT.md"
+  install -Dm644 crates/iris-fonts/assets/LICENSE-tabler-icons.txt \
+    "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-tabler-icons.txt"
+}

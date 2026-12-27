@@ -148,6 +148,11 @@
               install -Dm644 \
                 "crates/iris-platform-linux/assets/tray-template@2x.png" \
                 "$out/share/pixmaps/io.github.irispick.IrisPick.png"
+              install -Dm644 \
+                "crates/iris-platform-linux/assets/irispick.service" \
+                "$out/lib/systemd/user/irispick.service"
+              substituteInPlace "$out/lib/systemd/user/irispick.service" \
+                --replace-fail "/usr/bin/irispick" "$out/bin/irispick"
             '';
 
           postFixup = pkgs.lib.optionalString isLinux ''
