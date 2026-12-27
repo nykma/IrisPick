@@ -496,7 +496,7 @@ fn zero_copy_probe_run(event_loop: &ActiveEventLoop) -> anyhow::Result<Vec<Strin
     // A hidden window only exists to obtain a wgpu device for the same adapter.
     let window =
         Arc::new(event_loop.create_window(Window::default_attributes().with_visible(false))?);
-    let instance = iris_render::instance();
+    let instance = iris_render::instance_with_display(Some(event_loop.owned_display_handle()));
     let surface = instance.create_surface(window)?;
     let gpu = iris_render::GpuContext::for_surface(&instance, &surface)
         .map_err(|e| anyhow!("gpu: {e}"))?;

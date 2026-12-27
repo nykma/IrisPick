@@ -298,7 +298,7 @@ impl ApplicationHandler<UserEvent> for Resident {
                 Err(err) => log::warn!("anchor window: {err}"),
             }
         }
-        self.prewarm_renderer();
+        self.prewarm_renderer(event_loop);
         event_loop.set_control_flow(ControlFlow::Wait);
 
         if let Some((cycles, gap)) = self.bench.filter(|_| !self.bench_started) {
@@ -365,17 +365,7 @@ impl ApplicationHandler<UserEvent> for Resident {
             UserEvent::Screenshot { requested_at } => self.screenshot(event_loop, requested_at),
             UserEvent::BenchClose => {
                 if self.overlay.is_some() {
-                    if let Some(session) = self.overlay.as_mut() {
-                        session.park();
-                    }
-                    if let Some(backend) = self.backend.as_ref() {
-                        backend.capture.discard();
-                    }
-                    self.park_deadline =
-                        Some(Instant::now() + Duration::from_secs(self.settings.park_secs));
-                    self.warm_deadline = (self.settings.park_secs > PARK_TRIM_AFTER.as_secs())
-                        .then(|| Instant::now() + PARK_TRIM_AFTER);
-                    self.fx_prewarm_deadline = None;
+                    self.close_overlay();
                 }
             }
             UserEvent::About => self.open_about(event_loop),
@@ -456,34 +446,7 @@ impl ApplicationHandler<UserEvent> for Resident {
             }
             let close = matches!(action, OverlayAction::Close | OverlayAction::Pin);
             if close {
-                log::debug!(
-                    "overlay close requested; parking for {}s",
-                    self.settings.park_secs
-                );
-                if let Some(session) = self.overlay.as_mut() {
-                    session.park();
-                }
-                // The pool saw the overlay appear, not disappear: drop the
-                // retained frame so the next screenshot cannot show the box
-                // that was just closed.
-                if let Some(backend) = self.backend.as_ref() {
-                    backend.capture.discard();
-                }
-                // Keep the hidden overlay warm for a few
-                // seconds so an immediate repeat is fast, then drop the
-                // whole GPU payload (window, surface, device, textures).
-                // Do not trim the working set here: the pages are about to
-                // be used again by the warm repeat.
-                self.park_deadline =
-                    Some(Instant::now() + std::time::Duration::from_secs(self.settings.park_secs));
-                self.warm_deadline = (self.settings.park_secs > PARK_TRIM_AFTER.as_secs())
-                    .then(|| Instant::now() + PARK_TRIM_AFTER);
-                // Hidden warm-up: compile lazy wgpu effect pipelines shortly
-                // after close so the next warm shot's first mosaic/blur does
-                // not hitch, without delaying this close.
-                self.fx_prewarm_deadline =
-                    (self.bench.is_none() && !self.synthetic_frame && self.settings.park_secs > 0)
-                        .then(|| Instant::now() + Duration::from_millis(200));
+                self.close_overlay();
                 event_loop.set_control_flow(ControlFlow::Wait);
             }
             return;
@@ -722,7 +685,52 @@ impl Resident {
     /// first shot at full cost. The renderer's own pipelines/textures are
     /// discarded; the host cache keeps the adapter/device for the next
     /// `create` on the same monitor.
-    fn prewarm_renderer(&mut self) {
+    /// Park or drop the overlay depending on platform window visibility
+    /// semantics. On Wayland `set_visible(false)` is a no-op, so we drop the
+    /// window/surface immediately while keeping the warm GPU state in the host.
+    fn close_overlay(&mut self) {
+        let can_park = self
+            .backend
+            .as_ref()
+            .is_none_or(|backend| backend.window.supports_window_parking());
+        if let Some(backend) = self.backend.as_ref() {
+            backend.capture.discard();
+        }
+        if !can_park {
+            if let Some(overlay) = self.overlay.take() {
+                if overlay.render_failed() {
+                    self.render_host.expire();
+                } else if self.settings.park_secs > 0
+                    || self.settings.wgpu_keep_gpu
+                    || self.settings.d3d11_keep_gpu
+                {
+                    self.render_host.adopt(overlay.monitor_handle());
+                } else {
+                    self.render_host.expire();
+                }
+            }
+            self.park_deadline = None;
+            self.warm_deadline = None;
+            self.fx_prewarm_deadline = None;
+            return;
+        }
+        log::debug!(
+            "overlay close requested; parking for {}s",
+            self.settings.park_secs
+        );
+        if let Some(session) = self.overlay.as_mut() {
+            session.park();
+        }
+        self.park_deadline =
+            Some(Instant::now() + std::time::Duration::from_secs(self.settings.park_secs));
+        self.warm_deadline = (self.settings.park_secs > PARK_TRIM_AFTER.as_secs())
+            .then(|| Instant::now() + PARK_TRIM_AFTER);
+        self.fx_prewarm_deadline =
+            (self.bench.is_none() && !self.synthetic_frame && self.settings.park_secs > 0)
+                .then(|| Instant::now() + Duration::from_millis(200));
+    }
+
+    fn prewarm_renderer(&mut self, event_loop: &ActiveEventLoop) {
         if self.bench.is_some() || self.synthetic_frame || !self.render_cache {
             // Benchmarks measure the cold path; there is no cache to warm
             // when the user opted out of the warm path.
@@ -750,6 +758,7 @@ impl Resident {
             monitor_handle: monitor.native_handle,
             adapter_luid: monitor.adapter_luid,
             window_handle: backend.window.native_handle(&anchor),
+            display_handle: Some(event_loop.owned_display_handle()),
         };
         match self.render_host.create(init) {
             Ok(renderer) => {
@@ -1112,7 +1121,9 @@ impl Resident {
             .decorations(false)
             .resizable(true)
             .close_on_escape(false)
-            .visible(false);
+            .visible(false)
+            .transparent(!backend.window.supports_window_opacity())
+            .app_id("io.github.irispick.IrisPick.pin");
         // Pin placement follows the trigger (see `PinAnchor`); the resolved
         // position is applied after creation, since winit's creation path
         // converts positions with the main display's scale on macOS and
@@ -1143,12 +1154,14 @@ impl Resident {
                     platform.window.prepare_floating_window(window.window());
                     // Present one frame while still hidden (Windows) so the
                     // compositor cannot flash the empty window backing
-                    // before the first redraw. macOS cannot hand out a
-                    // drawable while the window is ordered out; there the
-                    // floating-window hook clears the backing instead.
-                    let painted = Instant::now();
-                    window.paint_once();
-                    log::debug!("pin pre-paint: {} ms", painted.elapsed().as_millis());
+                    // before the first redraw. Wayland forbids presenting
+                    // before `xdg_surface.configure`; macOS cannot hand out a
+                    // drawable while ordered out.
+                    if platform.window.can_present_before_show() {
+                        let painted = Instant::now();
+                        window.paint_once();
+                        log::debug!("pin pre-paint: {} ms", painted.elapsed().as_millis());
+                    }
                     window.window().set_visible(true);
                     platform.window.floating_window_shown(window.window());
                 } else {

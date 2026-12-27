@@ -38,7 +38,17 @@ impl WgpuSimpleWindow {
             .with_inner_size(PhysicalSize::new(options.size.0, options.size.1))
             .with_resizable(options.resizable)
             .with_decorations(options.decorations)
+            .with_transparent(options.transparent)
             .with_visible(options.visible);
+        #[cfg(target_os = "linux")]
+        {
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            let app_id = options
+                .app_id
+                .as_deref()
+                .unwrap_or("io.github.irispick.IrisPick");
+            attrs = attrs.with_name(app_id, "");
+        }
         if options.always_on_top {
             attrs = attrs.with_window_level(WindowLevel::AlwaysOnTop);
         }
@@ -51,7 +61,7 @@ impl WgpuSimpleWindow {
                 .map_err(|e| format!("create_window: {e}"))?,
         );
 
-        let instance = gpu::instance();
+        let instance = gpu::instance_with_display(Some(event_loop.owned_display_handle()));
         let surface = instance
             .create_surface(window.clone())
             .map_err(|e| format!("create_surface: {e}"))?;
@@ -68,6 +78,25 @@ impl WgpuSimpleWindow {
             .find(|f| f.is_srgb())
             .or_else(|| caps.formats.first().copied())
             .ok_or_else(|| "surface has no formats".to_string())?;
+        let alpha_mode = if options.transparent {
+            [
+                wgpu::CompositeAlphaMode::PreMultiplied,
+                wgpu::CompositeAlphaMode::PostMultiplied,
+                wgpu::CompositeAlphaMode::Inherit,
+                wgpu::CompositeAlphaMode::Auto,
+            ]
+            .into_iter()
+            .find(|mode| caps.alpha_modes.contains(mode))
+            .or_else(|| caps.alpha_modes.first().copied())
+            .unwrap_or(wgpu::CompositeAlphaMode::Auto)
+        } else if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
+            wgpu::CompositeAlphaMode::Opaque
+        } else {
+            caps.alpha_modes
+                .first()
+                .copied()
+                .unwrap_or(wgpu::CompositeAlphaMode::Auto)
+        };
         let size = window.inner_size();
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -77,7 +106,7 @@ impl WgpuSimpleWindow {
             height: size.height.max(1),
             present_mode: wgpu::PresentMode::Fifo,
             desired_maximum_frame_latency: 1,
-            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            alpha_mode,
             view_formats: vec![],
         };
         surface.configure(&gpu.device, &config);
@@ -186,9 +215,25 @@ impl WgpuSimpleWindow {
         if close {
             self.close_requested = true;
         }
+        let surface_opacity = self.content.surface_opacity().clamp(0.0, 1.0);
         self.state
             .handle_platform_output(&self.window, output.platform_output);
-        let jobs = self.ctx.tessellate(output.shapes, output.pixels_per_point);
+        let mut jobs = self.ctx.tessellate(output.shapes, output.pixels_per_point);
+        if surface_opacity < 0.999 {
+            for job in &mut jobs {
+                if let egui::epaint::Primitive::Mesh(mesh) = &mut job.primitive {
+                    for vertex in &mut mesh.vertices {
+                        let [r, g, b, a] = vertex.color.to_array();
+                        vertex.color = egui::Color32::from_rgba_premultiplied(
+                            (r as f32 * surface_opacity).round() as u8,
+                            (g as f32 * surface_opacity).round() as u8,
+                            (b as f32 * surface_opacity).round() as u8,
+                            (a as f32 * surface_opacity).round() as u8,
+                        );
+                    }
+                }
+            }
+        }
         for (id, deltas) in &output.textures_delta.set {
             for delta in deltas {
                 self.renderer
@@ -252,10 +297,10 @@ impl WgpuSimpleWindow {
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.012,
-                            g: 0.012,
-                            b: 0.014,
-                            a: 1.0,
+                            r: 0.012 * surface_opacity as f64,
+                            g: 0.012 * surface_opacity as f64,
+                            b: 0.014 * surface_opacity as f64,
+                            a: surface_opacity as f64,
                         }),
                         store: wgpu::StoreOp::Store,
                     },
