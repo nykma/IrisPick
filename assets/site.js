@@ -3799,6 +3799,70 @@
     });
   }
 
+  function initDocs() {
+    const copyButtons = Array.from(document.querySelectorAll("[data-copy-code]"));
+    const copyIdle = lang === "zh" ? "复制" : "Copy";
+    const copyDone = lang === "zh" ? "已复制" : "Copied";
+    const copyFail = lang === "zh" ? "复制失败" : "Failed";
+
+    copyButtons.forEach((button) => {
+      let timer = 0;
+      button.addEventListener("click", async () => {
+        const block = button.closest(".code-block");
+        const code = block ? block.querySelector("pre code") : null;
+        if (!code) return;
+        const ok = await copyText(code.textContent || "");
+        window.clearTimeout(timer);
+        button.classList.toggle("is-copied", ok);
+        button.textContent = ok ? copyDone : copyFail;
+        timer = window.setTimeout(() => {
+          button.classList.remove("is-copied");
+          button.textContent = copyIdle;
+        }, 1800);
+      });
+    });
+
+    const toc = document.querySelector("[data-doc-toc]");
+    if (!toc) return;
+    const links = Array.from(toc.querySelectorAll('a[href^="#"]'));
+    const targets = links
+      .map((link) => {
+        const id = link.getAttribute("href").slice(1);
+        const el = id ? document.getElementById(id) : null;
+        return el ? { id, el, link } : null;
+      })
+      .filter(Boolean);
+    if (!targets.length) return;
+
+    function setActive(id) {
+      targets.forEach((item) => {
+        const active = item.id === id;
+        item.link.classList.toggle("is-active", active);
+        if (active) item.link.setAttribute("aria-current", "location");
+        else item.link.removeAttribute("aria-current");
+      });
+    }
+
+    if ("IntersectionObserver" in window) {
+      const visible = new Set();
+      const observer = new IntersectionObserver(
+        (entries) => {
+          entries.forEach((entry) => {
+            if (entry.isIntersecting) visible.add(entry.target.id);
+            else visible.delete(entry.target.id);
+          });
+          const first = targets.find((item) => visible.has(item.id));
+          if (first) setActive(first.id);
+        },
+        { rootMargin: "-18% 0px -65% 0px", threshold: 0 }
+      );
+      targets.forEach((item) => observer.observe(item.el));
+    }
+
+    setActive(targets[0].id);
+  }
+
   initPerf();
   initDemo();
+  initDocs();
 })();

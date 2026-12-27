@@ -113,7 +113,7 @@
         <a href="#features">功能</a>
         <a href="#hdr">HDR</a>
         <a href="#privacy">隐私</a>
-        <a href="#docs">文档</a>
+        <a href="docs/index.html">文档</a>
         <a href="#download">下载</a>
       </nav>
 
@@ -126,7 +126,7 @@
             <a href="#features">功能</a>
             <a href="#hdr">HDR</a>
             <a href="#privacy">隐私</a>
-            <a href="#docs">文档</a>
+            <a href="docs/index.html">文档</a>
             <a href="#download">下载</a>
           </nav>
         </details>
@@ -147,7 +147,7 @@
           <div class="hero__copy">
             <p class="hero__eyebrow">
               <span class="pulse-dot" aria-hidden="true"></span>
-              <span>Windows + macOS 26+</span>
+              <span>Windows · macOS 26+ · Linux (Wayland)</span>
               <span class="sep" aria-hidden="true"></span>
               <span>HDR→SDR 实时可调</span>
               <span class="sep" aria-hidden="true"></span>
@@ -637,6 +637,26 @@
 
     <section class="section section--light docs" id="docs">
       <div class="container">
+        <div class="docs-banner reveal">
+          <div class="docs-banner__body">
+            <p class="eyebrow eyebrow--dark"><span class="eyebrow__rule" aria-hidden="true"></span>NEW · DOCUMENTATION HUB</p>
+            <h3 class="docs-banner__title">Linux / Wayland 文档专栏</h3>
+            <p class="docs-banner__desc">涵盖 Niri、Hyprland、Sway 与 KDE KWin 的自动检测与原生增强矩阵，NixOS（Home Manager）与 Arch Linux（AUR / <code>makepkg</code>）安装教程，守护进程 IPC 与快捷键配置，以及分层 Debug 排障策略。</p>
+            <div class="docs-banner__chips">
+              <a class="docs-banner__chip" href="docs/index.html#wm">WM 适配矩阵</a>
+              <a class="docs-banner__chip" href="docs/index.html#install">NixOS &amp; Arch 安装</a>
+              <a class="docs-banner__chip" href="docs/index.html#usage">守护进程与快捷键</a>
+              <a class="docs-banner__chip" href="docs/index.html#debug">Linux Debug 策略</a>
+            </div>
+          </div>
+          <div class="docs-banner__cta">
+            <a class="btn btn--primary btn--lg" href="docs/index.html">
+              进入文档专栏
+              <svg class="icon" aria-hidden="true"><use href="#i-arrow-right"></use></svg>
+            </a>
+          </div>
+        </div>
+
         <div class="docs__grid">
           <div class="docs__intro reveal">
             <p class="eyebrow"><span class="eyebrow__rule" aria-hidden="true"></span>DOCS &amp; FAQ</p>
@@ -644,6 +664,11 @@
             <p>热键、保存模板、OCR 模型、构建与渲染器——都写在仓库文档里。</p>
           </div>
           <div class="doc-links reveal">
+            <a class="doc-link" href="docs/index.html">
+              <span class="doc-link__icon"><svg class="icon" aria-hidden="true"><use href="#i-window"></use></svg></span>
+              <div><strong>Linux 与 Wayland</strong><span>4 个 WM 适配、NixOS / Arch 安装与 Debug</span></div>
+              <svg class="icon" aria-hidden="true"><use href="#i-arrow-right"></use></svg>
+            </a>
             <a class="doc-link" href="https://github.com/ryans233/IrisPick/blob/main/docs/usage.md" target="_blank" rel="noopener">
               <span class="doc-link__icon"><svg class="icon" aria-hidden="true"><use href="#i-doc"></use></svg></span>
               <div><strong>使用说明</strong><span>热键、覆盖层工具、OCR、二维码、曲线与贴图</span></div>
@@ -786,6 +811,7 @@
       </nav>
       <nav class="footer__col" aria-label="文档">
         <h3>文档</h3>
+        <a href="docs/index.html">文档专栏（Linux / Wayland）</a>
         <a href="https://github.com/ryans233/IrisPick/blob/main/docs/usage.md" target="_blank" rel="noopener">使用说明</a>
         <a href="https://github.com/ryans233/IrisPick/blob/main/docs/settings.md" target="_blank" rel="noopener">设置</a>
         <a href="https://github.com/ryans233/IrisPick/blob/main/docs/building.md" target="_blank" rel="noopener">构建</a>
