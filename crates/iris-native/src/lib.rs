@@ -246,6 +246,18 @@ pub fn set_launch_at_login(enabled: bool) -> Result<(), String> {
     iris_platform_linux::startup::set_launch_at_login(enabled)
 }
 
+/// Auto-detected compositor/WM and active Linux enhancement paths.
+#[cfg(target_os = "linux")]
+pub fn desktop_diagnostics() -> Option<iris_config::DesktopDiagnostics> {
+    Some(iris_platform_linux::desktop_diagnostics())
+}
+
+/// Other platforms do not currently expose a WM diagnostics card.
+#[cfg(not(target_os = "linux"))]
+pub fn desktop_diagnostics() -> Option<iris_config::DesktopDiagnostics> {
+    None
+}
+
 /// Other targets have no startup integration yet.
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub fn set_launch_at_login(_enabled: bool) -> Result<(), String> {

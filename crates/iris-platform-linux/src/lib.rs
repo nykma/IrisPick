@@ -22,6 +22,7 @@ pub mod startup;
 pub mod tray;
 pub mod ui_detect;
 pub mod window;
+pub mod wm;
 
 use std::sync::Arc;
 
@@ -69,9 +70,14 @@ pub fn trim_working_set() {
     }
 }
 
-/// Global cursor query is unavailable on Wayland without compositor support.
+/// Global physical cursor position on compositors that expose it (Hyprland / KWin).
 pub fn cursor_position() -> Option<(i32, i32)> {
-    None
+    wm::cursor_position()
+}
+
+/// Auto-detected compositor/WM and active enhancement capabilities.
+pub fn desktop_diagnostics() -> iris_config::DesktopDiagnostics {
+    wm::collect_diagnostics()
 }
 
 pub use service::{APP_ID, acquire_single_instance, signal_existing_instance};

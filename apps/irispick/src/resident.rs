@@ -1037,6 +1037,7 @@ impl Resident {
         let content = SettingsUi::new(settings, self.hotkeys.clone(), tone)
             .with_tone_defaults(tone_defaults)
             .with_wgpu_available(super::WGPU_BACKEND_AVAILABLE)
+            .with_diagnostics_provider(iris_native::desktop_diagnostics)
             .with_apply(move |runtime, hotkeys, tone| {
                 iris_native::set_launch_at_login(runtime.launch_at_login).map_err(|err| {
                     iris_i18n::tf("Launch at login failed: {err}", &[("err", &err)])

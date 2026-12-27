@@ -124,7 +124,7 @@ fn enclosing_rect(matching: &[&WindowEntry], current: RectI) -> Option<RectI> {
     best
 }
 
-fn is_self_window(app_id: &str, title: &str) -> bool {
+pub(crate) fn is_self_window(app_id: &str, title: &str) -> bool {
     let lower = app_id.to_ascii_lowercase();
     lower == "irispick"
         || lower == "irispick-overlay"
@@ -173,6 +173,9 @@ fn query_compositor_windows(excluded: &[isize]) -> Vec<WindowEntry> {
         && let Some(windows) = query_sway_windows(Path::new(&socket), excluded)
     {
         return windows;
+    }
+    if crate::wm::is_kwin() {
+        return crate::wm::kwin_window_entries(excluded);
     }
     Vec::new()
 }
@@ -407,18 +410,30 @@ fn hyprland_request(socket: &Path, request: &str) -> Option<String> {
 fn query_hyprland_windows(socket: &Path, excluded: &[isize]) -> Option<Vec<WindowEntry>> {
     let monitors = hyprland_request(socket, "j/monitors")?;
     let clients = hyprland_request(socket, "j/clients")?;
-    parse_hyprland_clients(&monitors, &clients, excluded)
+    let layers = hyprland_request(socket, "j/layers");
+    parse_hyprland_scene(&monitors, &clients, layers.as_deref(), excluded)
 }
 
+#[cfg(test)]
 fn parse_hyprland_clients(
     monitors_json: &str,
     clients_json: &str,
+    excluded: &[isize],
+) -> Option<Vec<WindowEntry>> {
+    parse_hyprland_scene(monitors_json, clients_json, None, excluded)
+}
+
+fn parse_hyprland_scene(
+    monitors_json: &str,
+    clients_json: &str,
+    layers_json: Option<&str>,
     excluded: &[isize],
 ) -> Option<Vec<WindowEntry>> {
     let monitors_val: Value = serde_json::from_str(monitors_json).ok()?;
     let clients_val: Value = serde_json::from_str(clients_json).ok()?;
 
     let mut active_ws: HashMap<i64, (f64, RectI, bool)> = HashMap::new();
+    let mut monitor_scales: HashMap<String, (f64, RectI)> = HashMap::new();
     for mon in monitors_val.as_array()? {
         let scale = mon
             .get("scale")
@@ -430,6 +445,9 @@ fn parse_hyprland_clients(
         let w = mon.get("width").and_then(Value::as_i64).unwrap_or(0) as i32;
         let h = mon.get("height").and_then(Value::as_i64).unwrap_or(0) as i32;
         let bounds = RectI::new(x, y, w, h);
+        if let Some(name) = mon.get("name").and_then(Value::as_str) {
+            monitor_scales.insert(name.to_string(), (scale, bounds));
+        }
         if let Some(id) = mon
             .get("activeWorkspace")
             .and_then(|ws| ws.get("id"))
@@ -557,7 +575,67 @@ fn parse_hyprland_clients(
             .then_with(|| b.floating.cmp(&a.floating))
             .then_with(|| a.focus_history.cmp(&b.focus_history))
     });
-    Some(ranked.into_iter().map(|r| r.entry).collect())
+    let mut top_layers = Vec::new();
+    let mut bottom_layers = Vec::new();
+    if let Some(raw_layers) = layers_json
+        && let Ok(layers_val) = serde_json::from_str::<Value>(raw_layers)
+        && let Some(obj) = layers_val.as_object()
+    {
+        let mut next_layer_id = 0xFFFF_0000_0000_0001u64;
+        for (mon_name, entry) in obj {
+            let Some(&(scale, bounds)) = monitor_scales.get(mon_name) else {
+                continue;
+            };
+            let Some(levels) = entry.get("levels").and_then(Value::as_object) else {
+                continue;
+            };
+            for level_key in ["3", "2", "1"] {
+                let Some(surfaces) = levels.get(level_key).and_then(Value::as_array) else {
+                    continue;
+                };
+                for surface in surfaces {
+                    let ns = surface
+                        .get("namespace")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if ns.is_empty() || ns.to_ascii_lowercase().contains("irispick") {
+                        continue;
+                    }
+                    let lx = surface.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+                    let ly = surface.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+                    let lw = surface.get("w").and_then(Value::as_f64).unwrap_or(0.0);
+                    let lh = surface.get("h").and_then(Value::as_f64).unwrap_or(0.0);
+                    let rect = RectI::new(
+                        (lx * scale).round() as i32,
+                        (ly * scale).round() as i32,
+                        (lw * scale).round() as i32,
+                        (lh * scale).round() as i32,
+                    )
+                    .intersect(&bounds);
+                    if rect.is_empty() {
+                        continue;
+                    }
+                    let item = WindowEntry {
+                        id: next_layer_id,
+                        rect,
+                        process: "layer-shell".into(),
+                        class: ns.to_string(),
+                        title: ns.to_string(),
+                    };
+                    next_layer_id += 1;
+                    if level_key == "1" {
+                        bottom_layers.push(item);
+                    } else {
+                        top_layers.push(item);
+                    }
+                }
+            }
+        }
+    }
+    let mut out = top_layers;
+    out.extend(ranked.into_iter().map(|r| r.entry));
+    out.extend(bottom_layers);
+    Some(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -601,19 +679,68 @@ fn collect_sway_leaves(
     in_floating: bool,
     floating_out: &mut Vec<WindowEntry>,
     tiled_out: &mut Vec<WindowEntry>,
+    containers_out: &mut Vec<WindowEntry>,
 ) {
     if let Some(floating_nodes) = node.get("floating_nodes").and_then(Value::as_array) {
         // Later floating nodes sit on top in Sway's stacking order.
         for child in floating_nodes.iter().rev() {
-            collect_sway_leaves(child, scale, excluded, true, floating_out, tiled_out);
+            collect_sway_leaves(
+                child,
+                scale,
+                excluded,
+                true,
+                floating_out,
+                tiled_out,
+                containers_out,
+            );
         }
     }
     let children = node.get("nodes").and_then(Value::as_array);
     let has_children = children.is_some_and(|c| !c.is_empty());
     if has_children {
+        let node_type = node.get("type").and_then(Value::as_str).unwrap_or_default();
+        if node_type == "con"
+            && children.is_some_and(|c| c.len() > 1)
+            && let Some(rect_obj) = node.get("rect")
+        {
+            let rx = rect_obj.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+            let ry = rect_obj.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+            let rw = rect_obj.get("width").and_then(Value::as_f64).unwrap_or(0.0);
+            let rh = rect_obj
+                .get("height")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let rect = RectI::new(
+                (rx * scale).round() as i32,
+                (ry * scale).round() as i32,
+                (rw * scale).round() as i32,
+                (rh * scale).round() as i32,
+            );
+            if !rect.is_empty() {
+                containers_out.push(WindowEntry {
+                    id: node.get("id").and_then(Value::as_u64).unwrap_or(0),
+                    rect,
+                    process: "sway-container".into(),
+                    class: "container".into(),
+                    title: node
+                        .get("layout")
+                        .and_then(Value::as_str)
+                        .unwrap_or("container")
+                        .to_string(),
+                });
+            }
+        }
         if let Some(children) = children {
             for child in children {
-                collect_sway_leaves(child, scale, excluded, in_floating, floating_out, tiled_out);
+                collect_sway_leaves(
+                    child,
+                    scale,
+                    excluded,
+                    in_floating,
+                    floating_out,
+                    tiled_out,
+                    containers_out,
+                );
             }
         }
         return;
@@ -715,6 +842,7 @@ fn parse_sway_tree(
 
     let mut floating = Vec::new();
     let mut tiled = Vec::new();
+    let mut containers = Vec::new();
     if let Some(output_nodes) = tree_val.get("nodes").and_then(Value::as_array) {
         for output_node in output_nodes {
             let out_name = output_node
@@ -738,6 +866,7 @@ fn parse_sway_tree(
                             false,
                             &mut floating,
                             &mut tiled,
+                            &mut containers,
                         );
                     }
                 }
@@ -745,6 +874,7 @@ fn parse_sway_tree(
         }
     }
     floating.extend(tiled);
+    floating.extend(containers);
     Some(floating)
 }
 
@@ -819,5 +949,32 @@ mod tests {
         assert_eq!(list[0].id, 22);
         assert_eq!(list[1].id, 21);
         assert_eq!(list[2].id, 20);
+    }
+
+    #[test]
+    fn parses_hyprland_layers_around_windows() {
+        let monitors = r#"[
+            {"name":"DP-1","x":0,"y":0,"width":2560,"height":1440,"scale":1.0,"activeWorkspace":{"id":1},"specialWorkspace":{"id":0}}
+        ]"#;
+        let clients = r#"[
+            {"address":"0x1","mapped":true,"hidden":false,"at":[0,30],"size":[1280,1410],"workspace":{"id":1},"floating":false,"pinned":false,"focusHistoryID":0,"class":"kitty","title":"term","pid":10}
+        ]"#;
+        let layers = r#"{
+            "DP-1": {
+                "levels": {
+                    "0": [{"x":0,"y":0,"w":2560,"h":1440,"namespace":"swww-daemon"}],
+                    "1": [{"x":20,"y":20,"w":300,"h":200,"namespace":"desktop-widget"}],
+                    "2": [{"x":0,"y":0,"w":2560,"h":30,"namespace":"waybar"}],
+                    "3": [{"x":100,"y":100,"w":400,"h":200,"namespace":"wofi"}]
+                }
+            }
+        }"#;
+
+        let list = parse_hyprland_scene(monitors, clients, Some(layers), &[]).unwrap();
+        assert_eq!(list.len(), 4);
+        assert_eq!(list[0].class, "wofi");
+        assert_eq!(list[1].class, "waybar");
+        assert_eq!(list[2].class, "kitty");
+        assert_eq!(list[3].class, "desktop-widget");
     }
 }

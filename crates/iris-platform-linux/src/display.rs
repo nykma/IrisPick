@@ -392,12 +392,19 @@ pub fn monitors() -> Vec<MonitorInfo> {
     vec![fallback_monitor()]
 }
 
-/// Return the active/focused monitor via compositor IPC when supported
-/// (Niri, Hyprland, Sway/i3). Returns `None` on compositors without a socket
-/// query so callers fall back to the first enumerated output.
+/// Return the active/focused monitor via cursor position (Hyprland / KWin)
+/// or compositor focused-output IPC (Niri, Hyprland, Sway/i3).
 pub fn monitor_at_pointer() -> Option<MonitorInfo> {
-    let focused_name = query_focused_output_name()?;
     let list = monitors();
+    if let Some((cx, cy)) = crate::wm::cursor_position()
+        && let Some(hit) = list
+            .iter()
+            .find(|monitor| monitor.bounds_phys.contains(cx, cy))
+            .cloned()
+    {
+        return Some(hit);
+    }
+    let focused_name = query_focused_output_name()?;
     list.into_iter()
         .find(|monitor| monitor.device_name == focused_name)
 }

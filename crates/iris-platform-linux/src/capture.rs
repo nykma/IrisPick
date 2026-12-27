@@ -322,6 +322,24 @@ fn capture_once(
         }
     }
 
+    if matches!(mode, CaptureMode::Auto) && crate::wm::is_kwin() {
+        match try_capture_kwin_screenshot2(monitor) {
+            Ok(frame) => {
+                log::info!(
+                    "capture (kwin-screenshot2): {} {}x{} in {} ms",
+                    monitor.device_name,
+                    frame.width,
+                    frame.height,
+                    started.elapsed().as_millis()
+                );
+                return Ok(frame);
+            }
+            Err(err) => {
+                log::debug!("kwin-screenshot2 unavailable ({err}); falling back to portal");
+            }
+        }
+    }
+
     let frame = capture_portal(monitor)?;
     log::info!(
         "capture (xdg-desktop-portal): {} {}x{} in {} ms",
@@ -1593,6 +1611,125 @@ fn capture_wlr_screencopy(
     }
     let _ = conn.flush();
     result
+}
+
+// ---------------------------------------------------------------------------
+// Tier 2.5: org.kde.KWin.ScreenShot2 (KDE Plasma Wayland)
+// ---------------------------------------------------------------------------
+
+fn qimage_to_bgra8(
+    raw: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    qformat: u32,
+) -> Result<Vec<u8>, String> {
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| "KWin screenshot row overflow".to_string())?;
+    if stride < row_bytes || raw.len() < stride * height as usize {
+        return Err("KWin screenshot buffer truncated".into());
+    }
+    let is_rgba = matches!(qformat, 17 | 18); // Format_RGBX8888 / Format_RGBA8888
+    let is_bgra = matches!(qformat, 4..=6); // Format_RGB32 / ARGB32 / ARGB32_Premultiplied
+    if !is_rgba && !is_bgra {
+        return Err(format!("unsupported KWin QImage format {qformat}"));
+    }
+    let mut out = vec![0u8; row_bytes * height as usize];
+    for y in 0..height as usize {
+        let src_row = &raw[y * stride..y * stride + row_bytes];
+        let dst_row = &mut out[y * row_bytes..(y + 1) * row_bytes];
+        if is_bgra {
+            dst_row.copy_from_slice(src_row);
+            for px in dst_row.as_chunks_mut::<4>().0 {
+                px[3] = 0xFF;
+            }
+        } else {
+            for (src, dst) in src_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+            {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = 0xFF;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn try_capture_kwin_screenshot2(monitor: &MonitorInfo) -> Result<CapturedFrame, CaptureError> {
+    use std::collections::HashMap;
+    use std::io::Read;
+    use zbus::zvariant::{Fd, OwnedValue, Value};
+
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(CaptureError::Backend(format!(
+            "pipe2: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+    let reader = std::thread::spawn(move || {
+        let mut file = std::fs::File::from(read_fd);
+        let mut buf = Vec::new();
+        let _ = file.read_to_end(&mut buf);
+        buf
+    });
+
+    let meta: HashMap<String, OwnedValue> = futures_lite::future::block_on(async {
+        let conn = zbus::Connection::session()
+            .await
+            .map_err(|e| CaptureError::Backend(format!("kwin dbus connect: {e}")))?;
+        let proxy = zbus::Proxy::new(
+            &conn,
+            "org.kde.KWin",
+            "/org/kde/KWin/ScreenShot2",
+            "org.kde.KWin.ScreenShot2",
+        )
+        .await
+        .map_err(|e| CaptureError::Backend(format!("kwin screenshot2 proxy: {e}")))?;
+        let mut options: HashMap<&str, Value<'_>> = HashMap::new();
+        options.insert("include-cursor", Value::Bool(false));
+        options.insert("native-resolution", Value::Bool(true));
+        let fd_arg = Fd::from(write_fd.as_fd());
+        let reply: HashMap<String, OwnedValue> = proxy
+            .call(
+                "CaptureScreen",
+                &(monitor.device_name.as_str(), options, fd_arg),
+            )
+            .await
+            .map_err(|e| CaptureError::Backend(format!("kwin CaptureScreen: {e}")))?;
+        drop(write_fd);
+        Ok::<_, CaptureError>(reply)
+    })?;
+
+    let raw = reader
+        .join()
+        .map_err(|_| CaptureError::Backend("kwin screenshot reader panicked".into()))?;
+    let get_u32 = |key: &str| -> Option<u32> {
+        let v = meta.get(key)?;
+        v.downcast_ref::<u32>().ok().or_else(|| {
+            v.downcast_ref::<i32>()
+                .ok()
+                .and_then(|n| u32::try_from(n).ok())
+        })
+    };
+    let width =
+        get_u32("width").ok_or_else(|| CaptureError::Backend("kwin missing width".into()))?;
+    let height =
+        get_u32("height").ok_or_else(|| CaptureError::Backend("kwin missing height".into()))?;
+    let stride = get_u32("stride").unwrap_or(width * 4) as usize;
+    let qformat = get_u32("format").unwrap_or(4);
+    let bgra =
+        qimage_to_bgra8(&raw, width, height, stride, qformat).map_err(CaptureError::Backend)?;
+    Ok(bgra_frame(bgra, width, height, monitor))
 }
 
 // ---------------------------------------------------------------------------

@@ -214,7 +214,8 @@ impl ApplicationHandler for SettingsProbe {
             Box::new(
                 SettingsUi::new(runtime, hotkeys, tone)
                     .with_tone_defaults(tone_defaults)
-                    .with_wgpu_available(super::WGPU_BACKEND_AVAILABLE),
+                    .with_wgpu_available(super::WGPU_BACKEND_AVAILABLE)
+                    .with_diagnostics_provider(iris_native::desktop_diagnostics),
             ),
         ) {
             Ok(window) => {

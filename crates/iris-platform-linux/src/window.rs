@@ -58,6 +58,7 @@ impl Drop for OverlayShortcutInhibitor {
 }
 
 static OVERLAY_INHIBITOR: Mutex<Option<OverlayShortcutInhibitor>> = Mutex::new(None);
+static PENDING_PIN_POS: Mutex<Option<(f64, f64)>> = Mutex::new(None);
 
 fn install_shortcut_inhibitor(window: &Window) -> Option<OverlayShortcutInhibitor> {
     let RawDisplayHandle::Wayland(display_handle) = window.display_handle().ok()?.as_raw() else {
@@ -137,7 +138,9 @@ fn resolve_pictures_dir(
 }
 
 impl WindowOps for LinuxWindowOps {
-    fn init_process(&self) {}
+    fn init_process(&self) {
+        crate::wm::ensure_session_pin_rules();
+    }
 
     fn local_utc_offset_secs(&self) -> i32 {
         chrono::Local::now().offset().local_minus_utc()
@@ -228,10 +231,31 @@ impl WindowOps for LinuxWindowOps {
     }
 
     fn pin_window_scale(&self) -> f64 {
-        crate::display::monitors()
-            .first()
+        crate::display::monitor_at_pointer()
+            .or_else(|| crate::display::monitors().into_iter().next())
             .map(|monitor| f64::from(monitor.scale))
             .unwrap_or(1.0)
+    }
+
+    fn pin_position_from_physical(&self, x: f64, y: f64) -> Option<winit::dpi::Position> {
+        *PENDING_PIN_POS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((x, y));
+        Some(winit::dpi::Position::Physical(
+            winit::dpi::PhysicalPosition::new(x.round() as i32, y.round() as i32),
+        ))
+    }
+
+    fn cursor_position(&self) -> Option<winit::dpi::PhysicalPosition<i32>> {
+        crate::cursor_position().map(|(x, y)| winit::dpi::PhysicalPosition::new(x, y))
+    }
+
+    fn floating_window_shown(&self, _window: &Window) {
+        let target_pos = PENDING_PIN_POS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        crate::wm::spawn_pin_placement(target_pos);
     }
 }
 
