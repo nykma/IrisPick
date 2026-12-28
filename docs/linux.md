@@ -71,7 +71,7 @@ makepkg -si
 systemctl --user enable --now irispick.service
 ```
 
-The package builds `irispick` offline from pinned `source=()` archives (PP-OCRv6 models and `ort-sys` prebuilt ONNX Runtime) and installs the binary, systemd user unit (`--daemon`), `.desktop` file, icons, and licenses under `/usr`.
+`makepkg` fetches sources and Cargo dependencies during `source=()` / `prepare()` (`cargo fetch --locked`), then runs `build()` and `check()` offline (`cargo --frozen`) against the pinned PP-OCRv6 models and `ort-sys` prebuilt ONNX Runtime archive before installing the binary, systemd user unit (`--daemon`), `.desktop` file, icons, and licenses under `/usr`.
 
 ## Compositor keybinding examples
 

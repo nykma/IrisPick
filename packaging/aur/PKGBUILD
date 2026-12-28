@@ -102,7 +102,7 @@ prepare() {
   _ort_meta
   cargo fetch --locked --target "${_target}"
 
-  local ort_dir="${srcdir}/ort-cache/ort.pyke.io/dfbin/${_target}/${_ort_hash}"
+  local ort_dir="${srcdir}/ort-cache/dfbin/${_target}/${_ort_hash}"
   mkdir -p "${ort_dir}"
   python - "${srcdir}/ort-${CARCH}.tar.lzma2" "${ort_dir}" <<'PY'
 import io
@@ -136,20 +136,22 @@ PY
 
 build() {
   cd "${srcdir}/IrisPick"
+  unset CARGO_NET_OFFLINE ORT_SKIP_DOWNLOAD ORT_OFFLINE
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
-  export CARGO_NET_OFFLINE=true
+  export ORT_CACHE_DIR="${srcdir}/ort-cache"
   export XDG_CACHE_HOME="${srcdir}/ort-cache"
   cargo build --frozen --release -p irispick
 }
 
 check() {
   cd "${srcdir}/IrisPick"
+  unset CARGO_NET_OFFLINE ORT_SKIP_DOWNLOAD ORT_OFFLINE
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
-  export CARGO_NET_OFFLINE=true
+  export ORT_CACHE_DIR="${srcdir}/ort-cache"
   export XDG_CACHE_HOME="${srcdir}/ort-cache"
-  cargo test --frozen -p iris-core -p iris-config -p iris-platform-linux
+  cargo test --frozen -p iris-core -p iris-config -p iris-ocr -p iris-platform-linux
 }
 
 package() {
