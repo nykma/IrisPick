@@ -225,7 +225,13 @@
 
               Service = {
                 Type = "simple";
-                ExecStart = lib.escapeShellArgs ([ "${cfg.package}/bin/irispick" ] ++ cfg.extraArgs);
+                ExecStart = lib.escapeShellArgs (
+                  [
+                    "${cfg.package}/bin/irispick"
+                    "--daemon"
+                  ]
+                  ++ cfg.extraArgs
+                );
                 Restart = "on-failure";
                 RestartSec = 2;
               }

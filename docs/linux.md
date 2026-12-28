@@ -6,21 +6,23 @@ systemd daemon backed by Unix socket IPC.
 
 ## Window manager support matrix
 
-| Compositor / WM | Screen capture | GPU zero-copy | Active monitor & cursor | Element detection | Pin auto-float & placement |
+| Compositor / WM | Screen capture | GPU zero-copy | Active monitor / cursor | Element detection | Pin auto-float & placement |
 | --- | --- | --- | --- | --- | --- |
-| **Niri** | `ext-image-copy-capture-v1` (fallback `wlr-screencopy`) | Vulkan DMA-BUF | `FocusedOutput` IPC | Scrolling-layout windows | `MoveWindowToFloating` + `MoveFloatingWindow` |
+| **Niri** | `ext-image-copy-capture-v1` (fallback `wlr-screencopy`) | Vulkan DMA-BUF | `FocusedOutput` IPC (focused monitor; no global cursor) | Scrolling-layout windows (recent Niri) / floating-only fallback (older Niri) | `MoveWindowToFloating` + `MoveFloatingWindow` |
 | **Hyprland** | `wlr-screencopy-unstable-v1` | Vulkan DMA-BUF (v3) | `j/cursorpos` + `j/monitors` | `j/clients` + `j/layers` (Top/Overlay/Bottom) | `windowrulev2` + `movewindowpixel` |
-| **Sway** | `ext-image-copy-capture-v1` / `wlr-screencopy` | Vulkan DMA-BUF | `GET_OUTPUTS` IPC | `GET_TREE` windows + split containers | `for_window` + `move position` |
-| **KDE Plasma (KWin)** | `org.kde.KWin.ScreenShot2` → `xdg-desktop-portal` | Portal fallback | KWin Scripting `workspace.cursorPos` | KWin Scripting stacking order | KWin Scripting `keepAbove` / `skipTaskbar` / `frameGeometry` |
+| **Sway** | `ext-image-copy-capture-v1` / `wlr-screencopy` | Vulkan DMA-BUF | `GET_OUTPUTS` IPC (focused monitor; no global cursor) | `GET_TREE` windows + split containers | `for_window` + logical `move position` |
+| **KDE Plasma (KWin)** | `org.kde.KWin.ScreenShot2` → `xdg-desktop-portal` | Portal fallback | KWin Scripting `workspace.cursorPos` | KWin Scripting stacking order (current desktop/activity) | KWin Scripting `keepAbove` / `skipTaskbar` / `frameGeometry` |
 | **Other Wayland** | `xdg-desktop-portal` (`ScreenCast` / `Screenshot`) | CPU fallback | Primary `wl_output` | Manual selection | Manual compositor window rules |
 
 Common across supported Wayland compositors:
 
-- **HDR display metadata**: queried via `wp-color-management-v1` when advertised.
+- **HDR display metadata**: queried via `wp-color-management-v1`. FP16 linear scRGB capture is only enabled when the compositor reports `ExtLinear` + sRGB/BT.709 primaries; PQ (`St2084Pq`), HLG, and wide-gamut outputs degrade to compositor-tonemapped 8-bit sRGB to avoid brightness/color errors.
 - **Keyboard shortcut inhibition**: `zwp_keyboard_shortcuts_inhibit_manager_v1` keeps `Esc`, `Tab`, and modifier chords routed to the overlay while active.
 - **Persistent clipboard**: `ext-data-control-v1` / `wlr-data-control-unstable-v1` via `wl-clipboard-rs` (with a one-shot helper subprocess when not running as a daemon), falling back to `arboard`.
 - **System tray**: `org.kde.StatusNotifierItem` + `com.canonical.dbusmenu`.
 - **Debug panel**: open **Settings → Advanced** (or run `irispick --wm-probe`) to inspect the detected session protocol, WM, detection source, and every active enhancement or fallback.
+
+> **Standalone WM environment note:** `irispick.service` starts after `graphical-session.target` when `WAYLAND_DISPLAY` is set. On compositors that do not import session variables automatically, run `dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP NIRI_SOCKET HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK` (and start `graphical-session.target` if needed) during compositor startup. The unit passes `--daemon`, which exits quietly if another instance already holds the lock.
 
 ## Installation
 
@@ -69,9 +71,7 @@ makepkg -si
 systemctl --user enable --now irispick.service
 ```
 
-The package builds `irispick` in release mode, fetches and verifies the pinned
-PP-OCRv6 models, and installs the binary, systemd user unit, `.desktop` file,
-icons, and licenses under `/usr`.
+The package builds `irispick` offline from pinned `source=()` archives (PP-OCRv6 models and `ort-sys` prebuilt ONNX Runtime) and installs the binary, systemd user unit (`--daemon`), `.desktop` file, icons, and licenses under `/usr`.
 
 ## Compositor keybinding examples
 

@@ -126,11 +126,24 @@ fn resolve_pin_position(
 ) -> Option<Position> {
     let (x, y) = match anchor {
         PinAnchor::Cursor => {
-            let point = backend.window.cursor_position()?;
-            (
-                f64::from(point.x) - f64::from(size.0) / 2.0,
-                f64::from(point.y) - f64::from(size.1) / 2.0,
-            )
+            if let Some(point) = backend.window.cursor_position() {
+                (
+                    f64::from(point.x) - f64::from(size.0) / 2.0,
+                    f64::from(point.y) - f64::from(size.1) / 2.0,
+                )
+            } else {
+                // Compositors without global cursor queries (e.g. Niri/Sway)
+                // center the pin on the focused/active monitor.
+                let monitor = backend
+                    .capture
+                    .monitor_at_pointer()
+                    .or_else(|| backend.capture.monitors().into_iter().next())?;
+                let bounds = monitor.bounds_phys;
+                (
+                    f64::from(bounds.x) + f64::from(bounds.w) / 2.0 - f64::from(size.0) / 2.0,
+                    f64::from(bounds.y) + f64::from(bounds.h) / 2.0 - f64::from(size.1) / 2.0,
+                )
+            }
         }
         PinAnchor::Monitor => {
             let monitor = backend
@@ -151,6 +164,7 @@ fn resolve_pin_position(
     backend.window.pin_position_from_physical(x, y)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_resident(
     settings: RuntimeSettings,
     hotkeys: iris_config::HotkeySettings,
@@ -159,12 +173,18 @@ pub(super) fn run_resident(
     synthetic_frame: bool,
     startup_pins: Vec<StartupPin>,
     pin_auto_exit: Option<u64>,
+    daemon: bool,
 ) -> anyhow::Result<()> {
     iris_native::init_process();
 
-    if !iris_native::acquire_single_instance() {
-        // Second launch: ask the resident instance for a screenshot and exit.
-        iris_native::signal_existing_instance();
+    let standalone_probe = bench.is_some() || pin_auto_exit.is_some();
+    if !standalone_probe && !iris_native::acquire_single_instance() {
+        if daemon {
+            log::info!("IrisPick daemon is already running; exiting");
+        } else {
+            // Second launch: ask the resident instance for a screenshot and exit.
+            iris_native::signal_existing_instance();
+        }
         return Ok(());
     }
     // Font enumeration is ~400 ms on macOS; do it once here instead of on the
@@ -555,7 +575,7 @@ impl ApplicationHandler<UserEvent> for Resident {
                         // path, so release the adapter with everything else.
                         self.render_host.expire();
                     }
-                } else {
+                } else if !self.render_host.retains_device() {
                     self.render_host.expire();
                 }
                 self.overlay = None;
@@ -640,7 +660,7 @@ impl Resident {
     }
 
     fn ensure_platform(&mut self, event_loop: &ActiveEventLoop) {
-        if self.platform.is_some() {
+        if self.platform.is_some() || self.bench.is_some() || self.pin_auto_exit.is_some() {
             return;
         }
         let hotkeys = self.hotkeys.clone();
@@ -709,9 +729,20 @@ impl Resident {
                     self.render_host.expire();
                 }
             }
-            self.park_deadline = None;
             self.warm_deadline = None;
             self.fx_prewarm_deadline = None;
+            if self.settings.park_secs == 0 {
+                if let Some(backend) = self.backend.take() {
+                    backend.capture.release_idle();
+                }
+                self.park_deadline = None;
+                if !self.render_host.retains_device() {
+                    iris_native::trim_working_set();
+                }
+            } else {
+                self.park_deadline =
+                    Some(Instant::now() + std::time::Duration::from_secs(self.settings.park_secs));
+            }
             return;
         }
         log::debug!(

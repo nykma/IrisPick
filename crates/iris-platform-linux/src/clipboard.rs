@@ -8,12 +8,13 @@
 
 use std::borrow::Cow;
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arboard::ImageData;
 use iris_core::export::encode_sdr_png;
@@ -283,11 +284,75 @@ fn copy_entries(entries: Vec<(String, Vec<u8>)>) -> Result<(), String> {
     }
 }
 
-fn read_wl_mime(mime: PasteMimeType<'_>) -> Result<Vec<u8>, PasteError> {
-    let (mut pipe, _) = get_contents(ClipboardType::Regular, Seat::Unspecified, mime)?;
-    let mut bytes = Vec::new();
-    let _ = pipe.read_to_end(&mut bytes);
-    Ok(bytes)
+const CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_millis(800);
+const MAX_CLIPBOARD_TEXT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CLIPBOARD_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+
+fn read_fd_bounded<R: Read + AsRawFd>(
+    mut reader: R,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let fd = reader.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags >= 0 {
+        unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    }
+    let deadline = Instant::now() + timeout;
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => return Ok(out),
+            Ok(n) => {
+                if out.len().saturating_add(n) > max_bytes {
+                    return Err(format!("clipboard payload exceeded {max_bytes} bytes"));
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err("clipboard read timed out".into());
+                };
+                if rem.is_zero() {
+                    return Err("clipboard read timed out".into());
+                }
+                let wait_ms = rem.as_millis().clamp(1, i32::MAX as u128) as i32;
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+                if rc < 0 {
+                    let os_err = std::io::Error::last_os_error();
+                    if os_err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(format!("clipboard poll: {os_err}"));
+                }
+                if rc == 0 {
+                    return Err("clipboard read timed out".into());
+                }
+            }
+            Err(err) => return Err(format!("clipboard read: {err}")),
+        }
+    }
+}
+
+enum WlReadError {
+    Empty,
+    Other(String),
+}
+
+fn read_wl_mime(mime: PasteMimeType<'_>, max_bytes: usize) -> Result<Vec<u8>, WlReadError> {
+    let (pipe, _) =
+        get_contents(ClipboardType::Regular, Seat::Unspecified, mime).map_err(|err| match err {
+            PasteError::ClipboardEmpty | PasteError::NoMimeType => WlReadError::Empty,
+            other => WlReadError::Other(other.to_string()),
+        })?;
+    read_fd_bounded(pipe, CLIPBOARD_READ_TIMEOUT, max_bytes).map_err(WlReadError::Other)
 }
 
 impl Clipboard for LinuxClipboard {
@@ -343,25 +408,27 @@ impl Clipboard for LinuxClipboard {
     }
 
     fn read_text(&self) -> Result<String, String> {
-        match read_wl_mime(PasteMimeType::Text) {
+        match read_wl_mime(PasteMimeType::Text, MAX_CLIPBOARD_TEXT_BYTES) {
             Ok(bytes) => return String::from_utf8(bytes).map_err(|err| err.to_string()),
-            Err(PasteError::ClipboardEmpty | PasteError::NoMimeType) => {
+            Err(WlReadError::Empty) => {
                 return Err("clipboard has no text".into());
             }
-            Err(_) => {}
+            Err(WlReadError::Other(err)) => {
+                log::debug!("wl-clipboard read_text failed ({err}); falling back to arboard");
+            }
         }
         self.with_fallback(|clipboard| clipboard.get_text())
     }
 
     fn read_image(&self) -> Result<PinImage, String> {
         for mime in ["image/png", "image/webp", "image/jpeg", "image/bmp"] {
-            match read_wl_mime(PasteMimeType::Specific(mime)) {
+            match read_wl_mime(PasteMimeType::Specific(mime), MAX_CLIPBOARD_IMAGE_BYTES) {
                 Ok(bytes) if !bytes.is_empty() => return decode_image_bytes(&bytes),
-                Ok(_) | Err(PasteError::NoMimeType) => continue,
-                Err(PasteError::ClipboardEmpty) => {
-                    return Err("clipboard is empty".into());
+                Ok(_) | Err(WlReadError::Empty) => continue,
+                Err(WlReadError::Other(err)) => {
+                    log::debug!("wl-clipboard read_image({mime}) failed ({err})");
+                    break;
                 }
-                Err(_) => break,
             }
         }
         let image = self.with_fallback(|clipboard| clipboard.get_image())?;
@@ -374,7 +441,7 @@ impl Clipboard for LinuxClipboard {
 
     fn read_files(&self) -> Vec<PathBuf> {
         for mime in ["text/uri-list", "x-special/gnome-copied-files"] {
-            if let Ok(bytes) = read_wl_mime(PasteMimeType::Specific(mime))
+            if let Ok(bytes) = read_wl_mime(PasteMimeType::Specific(mime), MAX_CLIPBOARD_TEXT_BYTES)
                 && let Ok(text) = String::from_utf8(bytes)
             {
                 let files = parse_uri_list(&text);
@@ -423,5 +490,41 @@ mod tests {
         let encoded = encode_entries(&entries).unwrap();
         let decoded = decode_entries(encoded.as_slice()).unwrap();
         assert_eq!(decoded, entries);
+    }
+
+    #[test]
+    fn read_fd_bounded_handles_data_cap_and_timeout() {
+        use std::os::fd::FromRawFd;
+
+        fn make_pipe() -> (std::fs::File, std::fs::File) {
+            let mut fds = [0i32; 2];
+            assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+            unsafe {
+                (
+                    std::fs::File::from_raw_fd(fds[0]),
+                    std::fs::File::from_raw_fd(fds[1]),
+                )
+            }
+        }
+
+        // Normal read
+        let (r, mut w) = make_pipe();
+        w.write_all(b"hello wayland").unwrap();
+        drop(w);
+        assert_eq!(
+            read_fd_bounded(r, Duration::from_millis(200), 64).unwrap(),
+            b"hello wayland"
+        );
+
+        // Size cap
+        let (r, mut w) = make_pipe();
+        w.write_all(&[1u8; 32]).unwrap();
+        drop(w);
+        assert!(read_fd_bounded(r, Duration::from_millis(200), 16).is_err());
+
+        // Timeout on stalled writer
+        let (r, _w) = make_pipe();
+        let err = read_fd_bounded(r, Duration::from_millis(50), 64).unwrap_err();
+        assert!(err.contains("timed out"), "unexpected error: {err}");
     }
 }

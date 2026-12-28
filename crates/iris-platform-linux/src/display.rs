@@ -9,7 +9,7 @@ use wayland_client::protocol::wl_registry;
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::wp::color_management::v1::client::wp_color_management_output_v1::WpColorManagementOutputV1;
 use wayland_protocols::wp::color_management::v1::client::wp_color_manager_v1::{
-    TransferFunction, WpColorManagerV1,
+    Primaries, TransferFunction, WpColorManagerV1,
 };
 use wayland_protocols::wp::color_management::v1::client::wp_image_description_info_v1::{
     self, WpImageDescriptionInfoV1,
@@ -23,6 +23,7 @@ use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::{self, Zxdg
 #[derive(Default)]
 struct ColorDescription {
     tf_named: Option<TransferFunction>,
+    primaries_named: Option<Primaries>,
     luminances: Option<(u32, u32, u32)>,
     target_luminance: Option<(u32, u32)>,
     target_max_cll: Option<u32>,
@@ -152,6 +153,11 @@ impl Dispatch<WpImageDescriptionInfoV1, u32> for State {
             } => {
                 entry.color.tf_named = Some(tf);
             }
+            wp_image_description_info_v1::Event::PrimariesNamed {
+                primaries: WEnum::Value(primaries),
+            } => {
+                entry.color.primaries_named = Some(primaries);
+            }
             wp_image_description_info_v1::Event::Luminances {
                 min_lum,
                 max_lum,
@@ -175,6 +181,7 @@ impl Dispatch<WpImageDescriptionInfoV1, u32> for State {
 
 fn hdr_info_from_color_description(
     tf: Option<TransferFunction>,
+    primaries: Option<Primaries>,
     luminances: Option<(u32, u32, u32)>,
     target_luminance: Option<(u32, u32)>,
     target_max_cll: Option<u32>,
@@ -186,15 +193,24 @@ fn hdr_info_from_color_description(
     let max_from_cll = target_max_cll.filter(|v| *v > 0).map(|v| v as f32);
     let effective_max = max_from_cll.or(max_from_target).or(max_from_primary);
 
-    let is_hdr_tf = matches!(
-        tf,
-        Some(TransferFunction::St2084Pq | TransferFunction::Hlg | TransferFunction::ExtLinear)
-    );
-    let extended_luminance = match (effective_max, ref_nits) {
-        (Some(max), Some(reference)) => max > reference * 1.25,
-        _ => false,
-    };
-    if !is_hdr_tf && !extended_luminance {
+    // IrisPick's FP16 capture contract is linear scRGB (BT.709/sRGB primaries,
+    // 1.0 == 80 nits). Wayland v1 capture protocols do not negotiate buffer
+    // transfer functions, so PQ/HLG or wide-gamut outputs must degrade to
+    // compositor-tonemapped 8-bit sRGB rather than misinterpreting code values.
+    if !matches!(tf, Some(TransferFunction::ExtLinear)) {
+        if matches!(tf, Some(TransferFunction::St2084Pq | TransferFunction::Hlg)) {
+            log::debug!(
+                "HDR output uses {:?} transfer function; degrading capture to 8-bit sRGB",
+                tf
+            );
+        }
+        return None;
+    }
+    if !matches!(primaries, None | Some(Primaries::Srgb)) {
+        log::debug!(
+            "HDR output uses non-sRGB primaries {:?}; degrading capture to 8-bit sRGB",
+            primaries
+        );
         return None;
     }
 
@@ -355,6 +371,7 @@ fn query_wayland_monitors() -> Option<Vec<MonitorInfo>> {
         let bounds = RectI::new(x, y, width, height);
         let hdr = hdr_info_from_color_description(
             entry.color.tf_named,
+            entry.color.primaries_named,
             entry.color.luminances,
             entry.color.target_luminance,
             entry.color.target_max_cll,
@@ -558,6 +575,7 @@ mod tests {
         assert!(
             hdr_info_from_color_description(
                 Some(TransferFunction::Gamma22),
+                Some(Primaries::Srgb),
                 Some((2000, 80, 80)),
                 Some((2000, 80)),
                 None,
@@ -566,24 +584,46 @@ mod tests {
             .is_none()
         );
 
-        // HDR PQ output returns populated HdrDisplayInfo.
-        let pq = hdr_info_from_color_description(
-            Some(TransferFunction::St2084Pq),
-            Some((50, 10000, 203)),
-            Some((50, 1000)),
-            None,
-            Some(600),
-        )
-        .unwrap();
-        assert_eq!(pq.sdr_white_nits, 203.0);
-        assert_eq!(pq.max_nits, 1000.0);
-        assert_eq!(pq.max_full_frame_nits, 600.0);
-        assert!((pq.min_nits - 0.005).abs() < 1e-4);
-        assert_eq!(pq.unit_nits, 80.0);
+        // PQ and HLG outputs degrade to 8-bit sRGB because v1 capture does not
+        // negotiate EOTF/gamut conversion.
+        assert!(
+            hdr_info_from_color_description(
+                Some(TransferFunction::St2084Pq),
+                Some(Primaries::Bt2020),
+                Some((50, 10000, 203)),
+                Some((50, 1000)),
+                None,
+                Some(600),
+            )
+            .is_none()
+        );
+        assert!(
+            hdr_info_from_color_description(
+                Some(TransferFunction::Hlg),
+                Some(Primaries::Bt2020),
+                Some((50, 10000, 203)),
+                Some((50, 1000)),
+                None,
+                Some(600),
+            )
+            .is_none()
+        );
+        assert!(
+            hdr_info_from_color_description(
+                Some(TransferFunction::ExtLinear),
+                Some(Primaries::Bt2020),
+                Some((0, 400, 100)),
+                None,
+                Some(800),
+                None,
+            )
+            .is_none()
+        );
 
-        // Extended linear HDR without explicit max_fall clamps to max_nits.
+        // Extended linear scRGB (sRGB/BT.709 primaries) returns populated metadata.
         let ext = hdr_info_from_color_description(
             Some(TransferFunction::ExtLinear),
+            Some(Primaries::Srgb),
             Some((0, 400, 100)),
             None,
             Some(800),
@@ -593,5 +633,6 @@ mod tests {
         assert_eq!(ext.max_nits, 800.0);
         assert_eq!(ext.max_full_frame_nits, 800.0);
         assert_eq!(ext.sdr_white_nits, 100.0);
+        assert_eq!(ext.unit_nits, 80.0);
     }
 }

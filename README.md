@@ -98,10 +98,10 @@ active or running in fallback mode.
 
 | WM | Capture | Zero-copy | Monitor / cursor | Element detection | Pin float & placement |
 | --- | --- | --- | --- | --- | --- |
-| **Niri** | `ext-image-copy-capture-v1` | Vulkan DMA-BUF | `FocusedOutput` | Windows | Auto-float + move IPC |
+| **Niri** | `ext-image-copy-capture-v1` | Vulkan DMA-BUF | `FocusedOutput` (monitor only) | Windows (recent Niri) | Auto-float + move IPC |
 | **Hyprland** | `wlr-screencopy` | Vulkan DMA-BUF | `j/cursorpos` | Windows + layers | `windowrulev2` + move |
-| **Sway** | `ext` / `wlr-screencopy` | Vulkan DMA-BUF | `GET_OUTPUTS` | Windows + containers | `for_window` + move |
-| **KWin (KDE)** | `ScreenShot2` → Portal | Portal fallback | KWin Scripting | KWin stacking order | KWin `keepAbove` / move |
+| **Sway** | `ext` / `wlr-screencopy` | Vulkan DMA-BUF | `GET_OUTPUTS` (monitor only) | Windows + containers | `for_window` + logical move |
+| **KWin (KDE)** | `ScreenShot2` → Portal | Portal fallback | KWin Scripting | Current desktop/activity | KWin `keepAbove` / move |
 | **Other Wayland** | `xdg-desktop-portal` | CPU fallback | Primary output | Manual selection | Compositor rules |
 
 - **NixOS (Home Manager):** import `inputs.irispick.homeManagerModules.default`

@@ -208,6 +208,35 @@ struct OutputRect {
     bounds_phys: RectI,
 }
 
+/// Returns `Some(true)` if non-floating Niri windows expose
+/// `layout.tile_pos_in_workspace_view`, `Some(false)` if tiled windows exist
+/// and all have `null` positions (older Niri releases), or `None` if there are
+/// currently no tiled windows.
+pub(crate) fn niri_tiled_positions_supported(windows_json: &str) -> Option<bool> {
+    let val: Value = serde_json::from_str(windows_json).ok()?;
+    let windows = val.get("Ok")?.get("Windows")?.as_array()?;
+    let mut saw_tiled = false;
+    for win in windows {
+        let is_floating = win
+            .get("is_floating")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if is_floating {
+            continue;
+        }
+        saw_tiled = true;
+        let has_pos = win
+            .get("layout")
+            .and_then(|l| l.get("tile_pos_in_workspace_view"))
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.len() >= 2 && arr[0].is_number() && arr[1].is_number());
+        if has_pos {
+            return Some(true);
+        }
+    }
+    saw_tiled.then_some(false)
+}
+
 fn parse_niri_windows(
     outputs_json: &str,
     workspaces_json: &str,
@@ -440,11 +469,17 @@ fn parse_hyprland_scene(
             .and_then(Value::as_f64)
             .filter(|s| *s > 0.0)
             .unwrap_or(1.0);
-        let x = mon.get("x").and_then(Value::as_i64).unwrap_or(0) as i32;
-        let y = mon.get("y").and_then(Value::as_i64).unwrap_or(0) as i32;
-        let w = mon.get("width").and_then(Value::as_i64).unwrap_or(0) as i32;
-        let h = mon.get("height").and_then(Value::as_i64).unwrap_or(0) as i32;
-        let bounds = RectI::new(x, y, w, h);
+        let x = mon.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+        let y = mon.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+        let mut w = mon.get("width").and_then(Value::as_i64).unwrap_or(0) as i32;
+        let mut h = mon.get("height").and_then(Value::as_i64).unwrap_or(0) as i32;
+        if matches!(
+            mon.get("transform").and_then(Value::as_i64),
+            Some(1 | 3 | 5 | 7)
+        ) {
+            std::mem::swap(&mut w, &mut h);
+        }
+        let bounds = RectI::new((x * scale).round() as i32, (y * scale).round() as i32, w, h);
         if let Some(name) = mon.get("name").and_then(Value::as_str) {
             monitor_scales.insert(name.to_string(), (scale, bounds));
         }
@@ -459,7 +494,7 @@ fn parse_hyprland_scene(
             .get("specialWorkspace")
             .and_then(|ws| ws.get("id"))
             .and_then(Value::as_i64)
-            && id > 0
+            && id != 0
         {
             active_ws.insert(id, (scale, bounds, true));
         }
@@ -976,5 +1011,46 @@ mod tests {
         assert_eq!(list[1].class, "waybar");
         assert_eq!(list[2].class, "kitty");
         assert_eq!(list[3].class, "desktop-widget");
+    }
+
+    #[test]
+    fn detects_niri_tiled_position_support() {
+        let supported = r#"{"Ok":{"Windows":[
+            {"id":1,"is_floating":false,"layout":{"tile_pos_in_workspace_view":[8.0,8.0],"window_size":[2544,1390]}}
+        ]}}"#;
+        assert_eq!(niri_tiled_positions_supported(supported), Some(true));
+
+        let older_niri = r#"{"Ok":{"Windows":[
+            {"id":1,"is_floating":false,"layout":{"tile_pos_in_workspace_view":null,"window_size":[1280,720]}},
+            {"id":2,"is_floating":true,"layout":{"tile_pos_in_workspace_view":[120.0,80.0],"window_size":[400,300]}}
+        ]}}"#;
+        assert_eq!(niri_tiled_positions_supported(older_niri), Some(false));
+
+        let floating_only = r#"{"Ok":{"Windows":[
+            {"id":2,"is_floating":true,"layout":{"tile_pos_in_workspace_view":[120.0,80.0],"window_size":[400,300]}}
+        ]}}"#;
+        assert_eq!(niri_tiled_positions_supported(floating_only), None);
+    }
+
+    #[test]
+    fn handles_hyprland_mixed_scale_bounds_and_negative_special_workspace() {
+        let monitors = r#"[
+            {"name":"HDMI-A-1","x":0,"y":0,"width":2560,"height":1440,"scale":1.0,"transform":0,"activeWorkspace":{"id":1},"specialWorkspace":{"id":0}},
+            {"name":"DP-1","x":2560,"y":0,"width":3840,"height":2160,"scale":2.0,"transform":0,"activeWorkspace":{"id":2},"specialWorkspace":{"id":-98}}
+        ]"#;
+        let clients = r#"[
+            {"address":"0x1","mapped":true,"hidden":false,"at":[3600,100],"size":[800,600],"workspace":{"id":2},"floating":false,"pinned":false,"focusHistoryID":1,"class":"firefox","title":"web","pid":10},
+            {"address":"0x2","mapped":true,"hidden":false,"at":[2700,200],"size":[500,400],"workspace":{"id":-98},"floating":true,"pinned":false,"focusHistoryID":0,"class":"scratchpad","title":"term","pid":11}
+        ]"#;
+
+        let list = parse_hyprland_scene(monitors, clients, None, &[]).unwrap();
+        assert_eq!(list.len(), 2);
+        // Negative special workspace window ranks above tiled windows.
+        assert_eq!(list[0].class, "scratchpad");
+        assert_eq!(list[0].rect, RectI::new(5400, 400, 1000, 800));
+        // Secondary 2x monitor bounds start at 2560*2 = 5120, spanning to 8960,
+        // so at=[3600,100] size=[800,600] (phys 7200..8800) must not be clipped.
+        assert_eq!(list[1].class, "firefox");
+        assert_eq!(list[1].rect, RectI::new(7200, 200, 1600, 1200));
     }
 }

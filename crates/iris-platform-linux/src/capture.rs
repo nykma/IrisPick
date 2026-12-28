@@ -11,7 +11,8 @@
 
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -56,6 +57,105 @@ use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_manager_v1::Z
 use crate::gpu::{DmabufAllocator, DmabufOffer};
 
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(15);
+const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_millis(250);
+const KWIN_DBUS_TIMEOUT: Duration = Duration::from_secs(5);
+const KWIN_PIPE_TIMEOUT: Duration = Duration::from_secs(2);
+const PORTAL_TIMEOUT: Duration = Duration::from_secs(12);
+const GST_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
+static WORKER_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn block_on_timeout<T>(
+    timeout: Duration,
+    fut: impl std::future::Future<Output = Result<T, CaptureError>>,
+) -> Result<T, CaptureError> {
+    let (tx, rx) = async_channel::bounded::<()>(1);
+    std::thread::spawn(move || {
+        std::thread::sleep(timeout);
+        let _ = tx.try_send(());
+    });
+    futures_lite::future::block_on(futures_lite::future::or(fut, async move {
+        let _ = rx.recv().await;
+        Err(CaptureError::Timeout)
+    }))
+}
+
+fn read_limited<R: std::io::Read>(
+    mut reader: R,
+    max_bytes: usize,
+) -> Result<Vec<u8>, std::io::Error> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => return Ok(buf),
+            Ok(n) => {
+                if buf.len().saturating_add(n) > max_bytes {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("capture stream exceeded {max_bytes} bytes"),
+                    ));
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn run_command_bounded(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| format!("spawn command: {err}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "missing command stdout".to_string())?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = tx.send(read_limited(stdout, max_bytes));
+    });
+    let bytes = match rx.recv_timeout(timeout) {
+        Ok(Ok(data)) => data,
+        Ok(Err(err)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("read command stdout: {err}"));
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("command timed out".into());
+        }
+    };
+    let wait_deadline = Instant::now() + Duration::from_secs(1);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < wait_deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                break child
+                    .wait()
+                    .map_err(|err| format!("wait killed child: {err}"))?;
+            }
+            Err(err) => return Err(format!("wait child: {err}")),
+        }
+    };
+    if !status.success() {
+        return Err(format!("command exited with status {status}"));
+    }
+    Ok(bytes)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CaptureMode {
@@ -92,9 +192,15 @@ enum Job {
     Release,
 }
 
+struct WorkerHandle {
+    id: u64,
+    tx: Sender<Job>,
+    done: Receiver<()>,
+    join: JoinHandle<()>,
+}
+
 pub struct LinuxCapture {
-    tx: Mutex<Option<Sender<Job>>>,
-    join: Mutex<Option<JoinHandle<()>>>,
+    worker: Mutex<Option<WorkerHandle>>,
 }
 
 impl Default for LinuxCapture {
@@ -106,43 +212,64 @@ impl Default for LinuxCapture {
 impl LinuxCapture {
     pub fn new() -> Self {
         Self {
-            tx: Mutex::new(None),
-            join: Mutex::new(None),
+            worker: Mutex::new(None),
         }
     }
 
-    fn ensure_worker(&self) -> Result<Sender<Job>, CaptureError> {
-        let mut tx_guard = self
-            .tx
+    fn ensure_worker(&self) -> Result<(u64, Sender<Job>), CaptureError> {
+        let mut guard = self
+            .worker
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(tx) = tx_guard.as_ref() {
-            return Ok(tx.clone());
+        if let Some(handle) = guard.as_ref() {
+            return Ok((handle.id, handle.tx.clone()));
         }
+        let id = WORKER_SEQ.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel::<Job>();
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
         let join = std::thread::Builder::new()
             .name("iris-capture-linux".into())
-            .spawn(move || worker_loop(rx))
+            .spawn(move || {
+                worker_loop(rx);
+                let _ = done_tx.try_send(());
+            })
             .map_err(|err| CaptureError::Backend(format!("spawn capture worker: {err}")))?;
-        *tx_guard = Some(tx.clone());
-        let mut join_guard = self
-            .join
+        *guard = Some(WorkerHandle {
+            id,
+            tx: tx.clone(),
+            done: done_rx,
+            join,
+        });
+        Ok((id, tx))
+    }
+
+    fn detach_worker(&self, id: u64) {
+        let mut guard = self
+            .worker
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *join_guard = Some(join);
-        Ok(tx)
+        if guard.as_ref().is_some_and(|w| w.id == id) {
+            // Drop sender + handle without joining so a wedged capture never
+            // blocks future screenshots or shutdown.
+            drop(guard.take());
+        }
     }
 }
 
 impl Drop for LinuxCapture {
     fn drop(&mut self) {
-        if let Ok(mut tx) = self.tx.lock() {
-            tx.take();
-        }
-        if let Ok(mut join) = self.join.lock()
-            && let Some(handle) = join.take()
-        {
-            let _ = handle.join();
+        let handle = self
+            .worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(handle) = handle {
+            drop(handle.tx);
+            if handle.done.recv_timeout(SHUTDOWN_JOIN_TIMEOUT).is_ok() {
+                let _ = handle.join.join();
+            } else {
+                log::warn!("capture worker did not exit within timeout; detaching");
+            }
         }
     }
 }
@@ -157,25 +284,33 @@ impl Capture for LinuxCapture {
     }
 
     fn capture(&self, monitor: &MonitorInfo, shared: bool) -> Result<CapturedFrame, CaptureError> {
-        let tx = self.ensure_worker()?;
+        let (worker_id, tx) = self.ensure_worker()?;
         let (reply, rx) = mpsc::sync_channel(1);
         tx.send(Job::Capture(Box::new(CaptureRequest {
             monitor: monitor.clone(),
             shared,
             reply,
         })))
-        .map_err(|_| CaptureError::Backend("capture worker stopped".into()))?;
-        rx.recv_timeout(CAPTURE_TIMEOUT)
-            .map_err(|_| CaptureError::Timeout)?
+        .map_err(|_| {
+            self.detach_worker(worker_id);
+            CaptureError::Backend("capture worker stopped".into())
+        })?;
+        match rx.recv_timeout(CAPTURE_TIMEOUT) {
+            Ok(result) => result,
+            Err(_) => {
+                self.detach_worker(worker_id);
+                Err(CaptureError::Timeout)
+            }
+        }
     }
 
     fn discard(&self) {}
 
     fn release_idle(&self) {
-        if let Ok(tx_guard) = self.tx.lock()
-            && let Some(tx) = tx_guard.as_ref()
+        if let Ok(guard) = self.worker.lock()
+            && let Some(handle) = guard.as_ref()
         {
-            let _ = tx.send(Job::Release);
+            let _ = handle.tx.send(Job::Release);
         }
     }
 }
@@ -185,8 +320,21 @@ type AllocatorSlot = Option<DmabufAllocator>;
 #[cfg(not(feature = "wgpu-backend"))]
 type AllocatorSlot = ();
 
+#[derive(Default)]
+struct WaylandCaptureCache {
+    ext: Option<ExtConn>,
+    wlr: Option<WlrConn>,
+}
+
+impl WaylandCaptureCache {
+    fn clear(&mut self) {
+        self.ext = None;
+        self.wlr = None;
+    }
+}
+
 fn worker_loop(rx: Receiver<Job>) {
-    let mut wl_conn: Option<Connection> = None;
+    let mut wl_cache = WaylandCaptureCache::default();
     #[cfg(feature = "wgpu-backend")]
     let mut allocator: AllocatorSlot = None;
     #[cfg(not(feature = "wgpu-backend"))]
@@ -197,13 +345,13 @@ fn worker_loop(rx: Receiver<Job>) {
                 let result = capture_once(
                     &request.monitor,
                     request.shared,
-                    &mut wl_conn,
+                    &mut wl_cache,
                     &mut allocator,
                 );
                 let _ = request.reply.send(result);
             }
             Job::Release => {
-                wl_conn = None;
+                wl_cache.clear();
                 #[cfg(feature = "wgpu-backend")]
                 {
                     allocator = None;
@@ -268,14 +416,14 @@ fn ensure_allocator(
 fn capture_once(
     monitor: &MonitorInfo,
     shared: bool,
-    wl_conn: &mut Option<Connection>,
+    wl_cache: &mut WaylandCaptureCache,
     allocator: &mut AllocatorSlot,
 ) -> Result<CapturedFrame, CaptureError> {
     let mode = CaptureMode::from_env();
     let started = Instant::now();
 
     if matches!(mode, CaptureMode::Auto | CaptureMode::Ext) {
-        match capture_ext_image_copy(monitor, shared, wl_conn, allocator) {
+        match capture_ext_image_copy(monitor, shared, wl_cache, allocator) {
             Ok(frame) => {
                 log::info!(
                     "capture (ext-image-copy-capture{}): {} {}x{} in {} ms",
@@ -299,7 +447,7 @@ fn capture_once(
     }
 
     if matches!(mode, CaptureMode::Auto | CaptureMode::Wlr) {
-        match capture_wlr_screencopy(monitor, shared, wl_conn, allocator) {
+        match capture_wlr_screencopy(monitor, shared, wl_cache, allocator) {
             Ok(frame) => {
                 log::info!(
                     "capture (wlr-screencopy{}): {} {}x{} in {} ms",
@@ -349,16 +497,6 @@ fn capture_once(
         started.elapsed().as_millis()
     );
     Ok(frame)
-}
-
-fn ensure_conn(slot: &mut Option<Connection>) -> Result<Connection, CaptureError> {
-    if let Some(conn) = slot.as_ref() {
-        return Ok(conn.clone());
-    }
-    let conn = Connection::connect_to_env()
-        .map_err(|err| CaptureError::Backend(format!("wayland connect: {err}")))?;
-    *slot = Some(conn.clone());
-    Ok(conn)
 }
 
 // ---------------------------------------------------------------------------
@@ -917,109 +1055,190 @@ fn try_ext_dmabuf_capture(
     })
 }
 
+// Reused per-worker Wayland connection and bound globals to avoid repeated
+// `registry_queue_init` object accumulation on long-lived connections.
+struct ExtConn {
+    conn: Connection,
+    queue: wayland_client::EventQueue<ExtState>,
+    qh: QueueHandle<ExtState>,
+    shm: WlShm,
+    source_mgr: ExtOutputImageCaptureSourceManagerV1,
+    capture_mgr: ExtImageCopyCaptureManagerV1,
+    #[cfg(feature = "wgpu-backend")]
+    dmabuf: Option<ZwpLinuxDmabufV1>,
+    state: ExtState,
+}
+
+impl ExtConn {
+    fn connect(want_dmabuf: bool) -> Result<Self, CaptureError> {
+        let conn = Connection::connect_to_env()
+            .map_err(|err| CaptureError::Backend(format!("wayland connect: {err}")))?;
+        let (globals, mut queue) = registry_queue_init::<ExtState>(&conn)
+            .map_err(|err| CaptureError::Backend(format!("ext registry: {err}")))?;
+        let qh = queue.handle();
+
+        let shm: WlShm = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|_| CaptureError::Unsupported)?;
+        let source_mgr: ExtOutputImageCaptureSourceManagerV1 = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|_| CaptureError::Unsupported)?;
+        let capture_mgr: ExtImageCopyCaptureManagerV1 = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|_| CaptureError::Unsupported)?;
+        #[cfg(feature = "wgpu-backend")]
+        let dmabuf: Option<ZwpLinuxDmabufV1> = if want_dmabuf {
+            globals.bind(&qh, 3..=4, ()).ok()
+        } else {
+            None
+        };
+        #[cfg(not(feature = "wgpu-backend"))]
+        let _ = want_dmabuf;
+
+        let mut state = ExtState {
+            outputs: Vec::new(),
+            width: 0,
+            height: 0,
+            shm_formats: Vec::new(),
+            #[cfg(feature = "wgpu-backend")]
+            dmabuf_device: None,
+            #[cfg(feature = "wgpu-backend")]
+            dmabuf_offers: Vec::new(),
+            #[cfg(feature = "wgpu-backend")]
+            buffer_created: None,
+            #[cfg(feature = "wgpu-backend")]
+            buffer_failed: false,
+            constraints_done: false,
+            stopped: false,
+            transform: Transform::Normal,
+            ready: false,
+            failed: false,
+        };
+        globals.contents().with_list(|list| {
+            for global in list {
+                if global.interface == "wl_output" {
+                    let output: WlOutput = globals.registry().bind(
+                        global.name,
+                        global.version.min(4),
+                        &qh,
+                        global.name,
+                    );
+                    state.outputs.push(OutputInfo {
+                        global_name: global.name,
+                        output,
+                        name: None,
+                    });
+                }
+            }
+        });
+        queue
+            .roundtrip(&mut state)
+            .map_err(|err| CaptureError::Backend(format!("ext roundtrip outputs: {err}")))?;
+
+        Ok(Self {
+            conn,
+            queue,
+            qh,
+            shm,
+            source_mgr,
+            capture_mgr,
+            #[cfg(feature = "wgpu-backend")]
+            dmabuf,
+            state,
+        })
+    }
+
+    fn reset_per_capture(&mut self) {
+        self.state.width = 0;
+        self.state.height = 0;
+        self.state.shm_formats.clear();
+        #[cfg(feature = "wgpu-backend")]
+        {
+            self.state.dmabuf_device = None;
+            self.state.dmabuf_offers.clear();
+            self.state.buffer_created = None;
+            self.state.buffer_failed = false;
+        }
+        self.state.constraints_done = false;
+        self.state.stopped = false;
+        self.state.transform = Transform::Normal;
+        self.state.ready = false;
+        self.state.failed = false;
+    }
+}
+
+impl Drop for ExtConn {
+    fn drop(&mut self) {
+        self.capture_mgr.destroy();
+        self.source_mgr.destroy();
+        #[cfg(feature = "wgpu-backend")]
+        if let Some(dmabuf) = self.dmabuf.take() {
+            dmabuf.destroy();
+        }
+        for entry in self.state.outputs.drain(..) {
+            if entry.output.version() >= 3 {
+                entry.output.release();
+            }
+        }
+        let _ = self.conn.flush();
+    }
+}
+
 fn capture_ext_image_copy(
     monitor: &MonitorInfo,
     shared: bool,
-    wl_conn: &mut Option<Connection>,
+    wl_cache: &mut WaylandCaptureCache,
     allocator_slot: &mut AllocatorSlot,
 ) -> Result<CapturedFrame, CaptureError> {
-    let conn = ensure_conn(wl_conn)?;
-    let (globals, mut queue) = registry_queue_init::<ExtState>(&conn)
-        .map_err(|err| CaptureError::Backend(format!("ext registry: {err}")))?;
-    let qh = queue.handle();
-
-    let shm: WlShm = globals
-        .bind(&qh, 1..=1, ())
-        .map_err(|_| CaptureError::Unsupported)?;
-    let source_mgr: ExtOutputImageCaptureSourceManagerV1 = globals
-        .bind(&qh, 1..=1, ())
-        .map_err(|_| CaptureError::Unsupported)?;
-    let capture_mgr: ExtImageCopyCaptureManagerV1 = globals
-        .bind(&qh, 1..=1, ())
-        .map_err(|_| CaptureError::Unsupported)?;
+    if wl_cache.ext.is_none() {
+        wl_cache.ext = Some(ExtConn::connect(shared)?);
+    }
     #[cfg(feature = "wgpu-backend")]
-    let dmabuf: Option<ZwpLinuxDmabufV1> = if shared {
-        globals.bind(&qh, 3..=4, ()).ok()
-    } else {
-        None
+    if shared
+        && wl_cache
+            .ext
+            .as_ref()
+            .is_some_and(|ext| ext.dmabuf.is_none())
+    {
+        wl_cache.ext = Some(ExtConn::connect(true)?);
+    }
+    let ext = wl_cache.ext.as_mut().expect("ext conn initialized");
+    ext.reset_per_capture();
+
+    let Some(target_output) = find_target_output(&ext.state.outputs, monitor) else {
+        wl_cache.ext = None;
+        return Err(CaptureError::NoMonitor);
     };
-
-    let mut state = ExtState {
-        outputs: Vec::new(),
-        width: 0,
-        height: 0,
-        shm_formats: Vec::new(),
-        #[cfg(feature = "wgpu-backend")]
-        dmabuf_device: None,
-        #[cfg(feature = "wgpu-backend")]
-        dmabuf_offers: Vec::new(),
-        #[cfg(feature = "wgpu-backend")]
-        buffer_created: None,
-        #[cfg(feature = "wgpu-backend")]
-        buffer_failed: false,
-        constraints_done: false,
-        stopped: false,
-        transform: Transform::Normal,
-        ready: false,
-        failed: false,
-    };
-
-    globals.contents().with_list(|list| {
-        for global in list {
-            if global.interface == "wl_output" {
-                let output: WlOutput =
-                    globals
-                        .registry()
-                        .bind(global.name, global.version.min(4), &qh, global.name);
-                state.outputs.push(OutputInfo {
-                    global_name: global.name,
-                    output,
-                    name: None,
-                });
-            }
-        }
-    });
-    queue
-        .roundtrip(&mut state)
-        .map_err(|err| CaptureError::Backend(format!("ext roundtrip outputs: {err}")))?;
-
-    let target_output =
-        find_target_output(&state.outputs, monitor).ok_or(CaptureError::NoMonitor)?;
-    let source = source_mgr.create_source(&target_output, &qh, ());
-    let session = capture_mgr.create_session(&source, CaptureOptions::empty(), &qh, ());
+    let source = ext.source_mgr.create_source(&target_output, &ext.qh, ());
+    let session = ext
+        .capture_mgr
+        .create_session(&source, CaptureOptions::empty(), &ext.qh, ());
 
     let deadline = Instant::now() + CAPTURE_TIMEOUT;
-    while !state.constraints_done && !state.stopped {
-        if Instant::now() >= deadline {
-            session.destroy();
-            source.destroy();
-            capture_mgr.destroy();
-            source_mgr.destroy();
-            #[cfg(feature = "wgpu-backend")]
-            if let Some(dmabuf) = dmabuf {
-                dmabuf.destroy();
-            }
-            return Err(CaptureError::Timeout);
-        }
-        queue
-            .blocking_dispatch(&mut state)
-            .map_err(|err| CaptureError::Backend(format!("ext constraints: {err}")))?;
-    }
-
+    let mut fatal_conn = false;
     let result = (|| {
-        if state.stopped || state.width == 0 || state.height == 0 {
+        while !ext.state.constraints_done && !ext.state.stopped {
+            if Instant::now() >= deadline {
+                return Err(CaptureError::Timeout);
+            }
+            ext.queue.blocking_dispatch(&mut ext.state).map_err(|err| {
+                fatal_conn = true;
+                CaptureError::Backend(format!("ext constraints: {err}"))
+            })?;
+        }
+        if ext.state.stopped || ext.state.width == 0 || ext.state.height == 0 {
             return Err(CaptureError::Backend("ext capture session stopped".into()));
         }
 
         #[cfg(feature = "wgpu-backend")]
-        if shared && let Some(dmabuf_mgr) = dmabuf.as_ref() {
+        if shared && let Some(dmabuf_mgr) = ext.dmabuf.as_ref() {
             match try_ext_dmabuf_capture(
                 monitor,
                 dmabuf_mgr,
                 &session,
-                &mut queue,
-                &qh,
-                &mut state,
+                &mut ext.queue,
+                &ext.qh,
+                &mut ext.state,
                 allocator_slot,
                 deadline,
             ) {
@@ -1032,55 +1251,58 @@ fn capture_ext_image_copy(
         #[cfg(not(feature = "wgpu-backend"))]
         let _ = (shared, allocator_slot);
 
-        let format = pick_shm_format(&state.shm_formats).ok_or_else(|| {
+        let format = pick_shm_format(&ext.state.shm_formats).ok_or_else(|| {
             CaptureError::Backend(format!(
                 "ext capture offered no supported shm format: {:?}",
-                state.shm_formats
+                ext.state.shm_formats
             ))
         })?;
-        let stride = state.width as usize * 4;
+        let stride = ext.state.width as usize * 4;
         let len = stride
-            .checked_mul(state.height as usize)
+            .checked_mul(ext.state.height as usize)
             .ok_or_else(|| CaptureError::Backend("ext shm size overflow".into()))?;
         let slot = ShmSlot::new(len)?;
-        let pool = shm.create_pool(slot.fd.as_fd(), len as i32, &qh, ());
+        let pool = ext
+            .shm
+            .create_pool(slot.fd.as_fd(), len as i32, &ext.qh, ());
         let buffer = pool.create_buffer(
             0,
-            state.width as i32,
-            state.height as i32,
+            ext.state.width as i32,
+            ext.state.height as i32,
             stride as i32,
             format,
-            &qh,
+            &ext.qh,
             (),
         );
-        state.ready = false;
-        state.failed = false;
-        state.transform = Transform::Normal;
-        let frame = session.create_frame(&qh, ());
+        ext.state.ready = false;
+        ext.state.failed = false;
+        ext.state.transform = Transform::Normal;
+        let frame = session.create_frame(&ext.qh, ());
         frame.attach_buffer(&buffer);
-        frame.damage_buffer(0, 0, state.width as i32, state.height as i32);
+        frame.damage_buffer(0, 0, ext.state.width as i32, ext.state.height as i32);
         frame.capture();
 
-        while !state.ready && !state.failed && !state.stopped {
+        while !ext.state.ready && !ext.state.failed && !ext.state.stopped {
             if Instant::now() >= deadline {
                 frame.destroy();
                 buffer.destroy();
                 pool.destroy();
                 return Err(CaptureError::Timeout);
             }
-            queue
-                .blocking_dispatch(&mut state)
-                .map_err(|err| CaptureError::Backend(format!("ext capture wait: {err}")))?;
+            ext.queue.blocking_dispatch(&mut ext.state).map_err(|err| {
+                fatal_conn = true;
+                CaptureError::Backend(format!("ext capture wait: {err}"))
+            })?;
         }
-        let converted = if state.ready {
+        let converted = if ext.state.ready {
             convert_shm_to_bgra8(
                 slot.as_slice(),
-                state.width,
-                state.height,
+                ext.state.width,
+                ext.state.height,
                 stride,
                 format,
                 false,
-                state.transform,
+                ext.state.transform,
             )
             .map(|(w, h, bytes)| bgra_frame(bytes, w, h, monitor))
         } else {
@@ -1094,18 +1316,10 @@ fn capture_ext_image_copy(
 
     session.destroy();
     source.destroy();
-    capture_mgr.destroy();
-    source_mgr.destroy();
-    #[cfg(feature = "wgpu-backend")]
-    if let Some(dmabuf) = dmabuf {
-        dmabuf.destroy();
+    let _ = ext.conn.flush();
+    if fatal_conn {
+        wl_cache.ext = None;
     }
-    for entry in state.outputs {
-        if entry.output.version() >= 3 {
-            entry.output.release();
-        }
-    }
-    let _ = conn.flush();
     result
 }
 
@@ -1405,108 +1619,181 @@ fn try_wlr_dmabuf_capture(
     })
 }
 
+struct WlrConn {
+    conn: Connection,
+    queue: wayland_client::EventQueue<WlrState>,
+    qh: QueueHandle<WlrState>,
+    shm: WlShm,
+    manager: ZwlrScreencopyManagerV1,
+    #[cfg(feature = "wgpu-backend")]
+    dmabuf: Option<ZwpLinuxDmabufV1>,
+    state: WlrState,
+}
+
+impl WlrConn {
+    fn connect(want_dmabuf: bool) -> Result<Self, CaptureError> {
+        let conn = Connection::connect_to_env()
+            .map_err(|err| CaptureError::Backend(format!("wayland connect: {err}")))?;
+        let (globals, mut queue) = registry_queue_init::<WlrState>(&conn)
+            .map_err(|err| CaptureError::Backend(format!("wlr registry: {err}")))?;
+        let qh = queue.handle();
+
+        let shm: WlShm = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|_| CaptureError::Unsupported)?;
+        let manager: ZwlrScreencopyManagerV1 = globals
+            .bind(&qh, 1..=3, ())
+            .map_err(|_| CaptureError::Unsupported)?;
+        #[cfg(feature = "wgpu-backend")]
+        let dmabuf: Option<ZwpLinuxDmabufV1> = if want_dmabuf && manager.version() >= 3 {
+            globals.bind(&qh, 3..=3, ()).ok()
+        } else {
+            None
+        };
+        #[cfg(not(feature = "wgpu-backend"))]
+        let _ = want_dmabuf;
+
+        let mut state = WlrState {
+            outputs: Vec::new(),
+            offers: Vec::new(),
+            #[cfg(feature = "wgpu-backend")]
+            dmabuf_offers: Vec::new(),
+            #[cfg(feature = "wgpu-backend")]
+            dmabuf_modifiers: std::collections::HashMap::new(),
+            #[cfg(feature = "wgpu-backend")]
+            buffer_created: None,
+            #[cfg(feature = "wgpu-backend")]
+            buffer_failed: false,
+            buffer_done: false,
+            y_invert: false,
+            ready: false,
+            failed: false,
+        };
+        globals.contents().with_list(|list| {
+            for global in list {
+                if global.interface == "wl_output" {
+                    let output: WlOutput = globals.registry().bind(
+                        global.name,
+                        global.version.min(4),
+                        &qh,
+                        global.name,
+                    );
+                    state.outputs.push(OutputInfo {
+                        global_name: global.name,
+                        output,
+                        name: None,
+                    });
+                }
+            }
+        });
+        queue
+            .roundtrip(&mut state)
+            .map_err(|err| CaptureError::Backend(format!("wlr roundtrip outputs: {err}")))?;
+
+        Ok(Self {
+            conn,
+            queue,
+            qh,
+            shm,
+            manager,
+            #[cfg(feature = "wgpu-backend")]
+            dmabuf,
+            state,
+        })
+    }
+
+    fn reset_per_capture(&mut self) {
+        self.state.offers.clear();
+        #[cfg(feature = "wgpu-backend")]
+        {
+            self.state.dmabuf_offers.clear();
+            self.state.buffer_created = None;
+            self.state.buffer_failed = false;
+        }
+        self.state.buffer_done = false;
+        self.state.y_invert = false;
+        self.state.ready = false;
+        self.state.failed = false;
+    }
+}
+
+impl Drop for WlrConn {
+    fn drop(&mut self) {
+        self.manager.destroy();
+        #[cfg(feature = "wgpu-backend")]
+        if let Some(dmabuf) = self.dmabuf.take() {
+            dmabuf.destroy();
+        }
+        for entry in self.state.outputs.drain(..) {
+            if entry.output.version() >= 3 {
+                entry.output.release();
+            }
+        }
+        let _ = self.conn.flush();
+    }
+}
+
 fn capture_wlr_screencopy(
     monitor: &MonitorInfo,
     shared: bool,
-    wl_conn: &mut Option<Connection>,
+    wl_cache: &mut WaylandCaptureCache,
     allocator_slot: &mut AllocatorSlot,
 ) -> Result<CapturedFrame, CaptureError> {
-    let conn = ensure_conn(wl_conn)?;
-    let (globals, mut queue) = registry_queue_init::<WlrState>(&conn)
-        .map_err(|err| CaptureError::Backend(format!("wlr registry: {err}")))?;
-    let qh = queue.handle();
-
-    let shm: WlShm = globals
-        .bind(&qh, 1..=1, ())
-        .map_err(|_| CaptureError::Unsupported)?;
-    let manager: ZwlrScreencopyManagerV1 = globals
-        .bind(&qh, 1..=3, ())
-        .map_err(|_| CaptureError::Unsupported)?;
+    if wl_cache.wlr.is_none() {
+        wl_cache.wlr = Some(WlrConn::connect(shared)?);
+    }
     #[cfg(feature = "wgpu-backend")]
-    let dmabuf: Option<ZwpLinuxDmabufV1> = if shared && manager.version() >= 3 {
-        globals.bind(&qh, 3..=3, ()).ok()
-    } else {
-        None
+    if shared
+        && wl_cache
+            .wlr
+            .as_ref()
+            .is_some_and(|wlr| wlr.dmabuf.is_none() && wlr.manager.version() >= 3)
+    {
+        wl_cache.wlr = Some(WlrConn::connect(true)?);
+    }
+    let wlr = wl_cache.wlr.as_mut().expect("wlr conn initialized");
+    wlr.reset_per_capture();
+
+    let Some(target_output) = find_target_output(&wlr.state.outputs, monitor) else {
+        wl_cache.wlr = None;
+        return Err(CaptureError::NoMonitor);
     };
-
-    let mut state = WlrState {
-        outputs: Vec::new(),
-        offers: Vec::new(),
-        #[cfg(feature = "wgpu-backend")]
-        dmabuf_offers: Vec::new(),
-        #[cfg(feature = "wgpu-backend")]
-        dmabuf_modifiers: std::collections::HashMap::new(),
-        #[cfg(feature = "wgpu-backend")]
-        buffer_created: None,
-        #[cfg(feature = "wgpu-backend")]
-        buffer_failed: false,
-        buffer_done: false,
-        y_invert: false,
-        ready: false,
-        failed: false,
-    };
-
-    globals.contents().with_list(|list| {
-        for global in list {
-            if global.interface == "wl_output" {
-                let output: WlOutput =
-                    globals
-                        .registry()
-                        .bind(global.name, global.version.min(4), &qh, global.name);
-                state.outputs.push(OutputInfo {
-                    global_name: global.name,
-                    output,
-                    name: None,
-                });
-            }
-        }
-    });
-    queue
-        .roundtrip(&mut state)
-        .map_err(|err| CaptureError::Backend(format!("wlr roundtrip outputs: {err}")))?;
-
-    let target_output =
-        find_target_output(&state.outputs, monitor).ok_or(CaptureError::NoMonitor)?;
     #[cfg_attr(not(feature = "wgpu-backend"), allow(unused_mut))]
-    let mut frame = manager.capture_output(0, &target_output, &qh, ());
-    let wait_buffer_done = manager.version() >= 3;
+    let mut frame = wlr.manager.capture_output(0, &target_output, &wlr.qh, ());
+    let wait_buffer_done = wlr.manager.version() >= 3;
 
     let deadline = Instant::now() + CAPTURE_TIMEOUT;
-    if wait_buffer_done {
-        while !state.buffer_done && !state.failed {
-            if Instant::now() >= deadline {
-                frame.destroy();
-                manager.destroy();
-                #[cfg(feature = "wgpu-backend")]
-                if let Some(dmabuf) = dmabuf {
-                    dmabuf.destroy();
-                }
-                return Err(CaptureError::Timeout);
-            }
-            queue
-                .blocking_dispatch(&mut state)
-                .map_err(|err| CaptureError::Backend(format!("wlr buffer_done: {err}")))?;
-        }
-    } else {
-        queue
-            .roundtrip(&mut state)
-            .map_err(|err| CaptureError::Backend(format!("wlr buffer roundtrip: {err}")))?;
-    }
-
+    let mut fatal_conn = false;
     let result = (|| {
-        if state.failed {
+        if wait_buffer_done {
+            while !wlr.state.buffer_done && !wlr.state.failed {
+                if Instant::now() >= deadline {
+                    return Err(CaptureError::Timeout);
+                }
+                wlr.queue.blocking_dispatch(&mut wlr.state).map_err(|err| {
+                    fatal_conn = true;
+                    CaptureError::Backend(format!("wlr buffer_done: {err}"))
+                })?;
+            }
+        } else {
+            wlr.queue.roundtrip(&mut wlr.state).map_err(|err| {
+                fatal_conn = true;
+                CaptureError::Backend(format!("wlr buffer roundtrip: {err}"))
+            })?;
+        }
+        if wlr.state.failed {
             return Err(CaptureError::Backend("wlr screencopy failed".into()));
         }
 
         #[cfg(feature = "wgpu-backend")]
-        if shared && let Some(dmabuf_mgr) = dmabuf.as_ref() {
+        if shared && let Some(dmabuf_mgr) = wlr.dmabuf.as_ref() {
             match try_wlr_dmabuf_capture(
                 monitor,
                 dmabuf_mgr,
                 &frame,
-                &mut queue,
-                &qh,
-                &mut state,
+                &mut wlr.queue,
+                &wlr.qh,
+                &mut wlr.state,
                 allocator_slot,
                 deadline,
             ) {
@@ -1515,26 +1802,25 @@ fn capture_wlr_screencopy(
                     log::debug!("wlr DMA-BUF capture skipped ({err}); falling back to wl_shm");
                     // A screencopy frame cannot be reused after a copy attempt.
                     frame.destroy();
-                    state.offers.clear();
-                    state.buffer_done = false;
-                    state.ready = false;
-                    state.failed = false;
-                    frame = manager.capture_output(0, &target_output, &qh, ());
+                    wlr.reset_per_capture();
+                    frame = wlr.manager.capture_output(0, &target_output, &wlr.qh, ());
                     if wait_buffer_done {
-                        while !state.buffer_done && !state.failed {
+                        while !wlr.state.buffer_done && !wlr.state.failed {
                             if Instant::now() >= deadline {
                                 return Err(CaptureError::Timeout);
                             }
-                            queue.blocking_dispatch(&mut state).map_err(|e| {
+                            wlr.queue.blocking_dispatch(&mut wlr.state).map_err(|e| {
+                                fatal_conn = true;
                                 CaptureError::Backend(format!("wlr shm retry buffer_done: {e}"))
                             })?;
                         }
                     } else {
-                        queue.roundtrip(&mut state).map_err(|e| {
+                        wlr.queue.roundtrip(&mut wlr.state).map_err(|e| {
+                            fatal_conn = true;
                             CaptureError::Backend(format!("wlr shm retry roundtrip: {e}"))
                         })?;
                     }
-                    if state.failed {
+                    if wlr.state.failed {
                         return Err(CaptureError::Backend("wlr screencopy retry failed".into()));
                     }
                 }
@@ -1543,7 +1829,8 @@ fn capture_wlr_screencopy(
         #[cfg(not(feature = "wgpu-backend"))]
         let _ = (shared, allocator_slot);
 
-        let offer = state
+        let offer = wlr
+            .state
             .offers
             .iter()
             .copied()
@@ -1557,36 +1844,39 @@ fn capture_wlr_screencopy(
             .checked_mul(offer.height as usize)
             .ok_or_else(|| CaptureError::Backend("wlr shm size overflow".into()))?;
         let slot = ShmSlot::new(len)?;
-        let pool = shm.create_pool(slot.fd.as_fd(), len as i32, &qh, ());
+        let pool = wlr
+            .shm
+            .create_pool(slot.fd.as_fd(), len as i32, &wlr.qh, ());
         let buffer = pool.create_buffer(
             0,
             offer.width as i32,
             offer.height as i32,
             offer.stride as i32,
             offer.format,
-            &qh,
+            &wlr.qh,
             (),
         );
         frame.copy(&buffer);
 
-        while !state.ready && !state.failed {
+        while !wlr.state.ready && !wlr.state.failed {
             if Instant::now() >= deadline {
                 buffer.destroy();
                 pool.destroy();
                 return Err(CaptureError::Timeout);
             }
-            queue
-                .blocking_dispatch(&mut state)
-                .map_err(|err| CaptureError::Backend(format!("wlr capture wait: {err}")))?;
+            wlr.queue.blocking_dispatch(&mut wlr.state).map_err(|err| {
+                fatal_conn = true;
+                CaptureError::Backend(format!("wlr capture wait: {err}"))
+            })?;
         }
-        let converted = if state.ready {
+        let converted = if wlr.state.ready {
             convert_shm_to_bgra8(
                 slot.as_slice(),
                 offer.width,
                 offer.height,
                 offer.stride as usize,
                 offer.format,
-                state.y_invert,
+                wlr.state.y_invert,
                 Transform::Normal,
             )
             .map(|(w, h, bytes)| bgra_frame(bytes, w, h, monitor))
@@ -1599,17 +1889,10 @@ fn capture_wlr_screencopy(
     })();
 
     frame.destroy();
-    manager.destroy();
-    #[cfg(feature = "wgpu-backend")]
-    if let Some(dmabuf) = dmabuf {
-        dmabuf.destroy();
+    let _ = wlr.conn.flush();
+    if fatal_conn {
+        wl_cache.wlr = None;
     }
-    for entry in state.outputs {
-        if entry.output.version() >= 3 {
-            entry.output.release();
-        }
-    }
-    let _ = conn.flush();
     result
 }
 
@@ -1663,7 +1946,6 @@ fn qimage_to_bgra8(
 
 fn try_capture_kwin_screenshot2(monitor: &MonitorInfo) -> Result<CapturedFrame, CaptureError> {
     use std::collections::HashMap;
-    use std::io::Read;
     use zbus::zvariant::{Fd, OwnedValue, Value};
 
     let mut fds = [0i32; 2];
@@ -1676,14 +1958,14 @@ fn try_capture_kwin_screenshot2(monitor: &MonitorInfo) -> Result<CapturedFrame, 
     let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
     let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
 
-    let reader = std::thread::spawn(move || {
-        let mut file = std::fs::File::from(read_fd);
-        let mut buf = Vec::new();
-        let _ = file.read_to_end(&mut buf);
-        buf
+    let (pipe_tx, pipe_rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let file = std::fs::File::from(read_fd);
+        let _ = pipe_tx.send(read_limited(file, MAX_CAPTURE_BYTES));
     });
 
-    let meta: HashMap<String, OwnedValue> = futures_lite::future::block_on(async {
+    let device_name = monitor.device_name.clone();
+    let meta: HashMap<String, OwnedValue> = block_on_timeout(KWIN_DBUS_TIMEOUT, async move {
         let conn = zbus::Connection::session()
             .await
             .map_err(|e| CaptureError::Backend(format!("kwin dbus connect: {e}")))?;
@@ -1700,19 +1982,17 @@ fn try_capture_kwin_screenshot2(monitor: &MonitorInfo) -> Result<CapturedFrame, 
         options.insert("native-resolution", Value::Bool(true));
         let fd_arg = Fd::from(write_fd.as_fd());
         let reply: HashMap<String, OwnedValue> = proxy
-            .call(
-                "CaptureScreen",
-                &(monitor.device_name.as_str(), options, fd_arg),
-            )
+            .call("CaptureScreen", &(device_name.as_str(), options, fd_arg))
             .await
             .map_err(|e| CaptureError::Backend(format!("kwin CaptureScreen: {e}")))?;
         drop(write_fd);
-        Ok::<_, CaptureError>(reply)
+        Ok(reply)
     })?;
 
-    let raw = reader
-        .join()
-        .map_err(|_| CaptureError::Backend("kwin screenshot reader panicked".into()))?;
+    let raw = pipe_rx
+        .recv_timeout(KWIN_PIPE_TIMEOUT)
+        .map_err(|_| CaptureError::Timeout)?
+        .map_err(|err| CaptureError::Backend(format!("kwin screenshot read: {err}")))?;
     let get_u32 = |key: &str| -> Option<u32> {
         let v = meta.get(key)?;
         v.downcast_ref::<u32>().ok().or_else(|| {
@@ -1773,7 +2053,7 @@ fn has_gst_launch() -> bool {
 
 fn capture_portal(monitor: &MonitorInfo) -> Result<CapturedFrame, CaptureError> {
     if has_gst_launch() {
-        match futures_lite::future::block_on(capture_portal_screencast(monitor)) {
+        match block_on_timeout(PORTAL_TIMEOUT, capture_portal_screencast(monitor)) {
             Ok(frame) => return Ok(frame),
             Err(err) => {
                 log::debug!(
@@ -1782,7 +2062,7 @@ fn capture_portal(monitor: &MonitorInfo) -> Result<CapturedFrame, CaptureError> 
             }
         }
     }
-    futures_lite::future::block_on(capture_portal_screenshot(monitor))
+    block_on_timeout(PORTAL_TIMEOUT, capture_portal_screenshot(monitor))
 }
 
 async fn capture_portal_screencast(monitor: &MonitorInfo) -> Result<CapturedFrame, CaptureError> {
@@ -1796,60 +2076,61 @@ async fn capture_portal_screencast(monitor: &MonitorInfo) -> Result<CapturedFram
         .create_session()
         .await
         .map_err(|err| CaptureError::Backend(format!("screencast session: {err}")))?;
-    let saved_token = load_screencast_token();
-    if let Err(err) = proxy
-        .select_sources(
-            &session,
-            CursorMode::Hidden,
-            SourceType::Monitor.into(),
-            false,
-            saved_token.as_deref(),
-            PersistMode::ExplicitlyRevoked,
-        )
-        .await
-    {
-        if saved_token.is_some() {
-            clear_screencast_token();
-        }
-        return Err(CaptureError::Backend(format!("screencast select: {err}")));
-    }
-    let response = proxy
-        .start(&session, None)
-        .await
-        .map_err(|err| CaptureError::Backend(format!("screencast start: {err}")))?
-        .response()
-        .map_err(|err| {
+    let result = async {
+        let saved_token = load_screencast_token();
+        if let Err(err) = proxy
+            .select_sources(
+                &session,
+                CursorMode::Hidden,
+                SourceType::Monitor.into(),
+                false,
+                saved_token.as_deref(),
+                PersistMode::ExplicitlyRevoked,
+            )
+            .await
+        {
             if saved_token.is_some() {
                 clear_screencast_token();
             }
-            CaptureError::Backend(format!("screencast response: {err}"))
-        })?;
-    if let Some(token) = response.restore_token() {
-        save_screencast_token(token);
-    }
-    let stream = response
-        .streams()
-        .first()
-        .ok_or_else(|| CaptureError::Backend("screencast returned no streams".into()))?;
-    let node_id = stream.pipe_wire_node_id();
-    let pw_fd = proxy
-        .open_pipe_wire_remote(&session)
-        .await
-        .map_err(|err| CaptureError::Backend(format!("open_pipe_wire_remote: {err}")))?;
+            return Err(CaptureError::Backend(format!("screencast select: {err}")));
+        }
+        let response = proxy
+            .start(&session, None)
+            .await
+            .map_err(|err| CaptureError::Backend(format!("screencast start: {err}")))?
+            .response()
+            .map_err(|err| {
+                if saved_token.is_some() {
+                    clear_screencast_token();
+                }
+                CaptureError::Backend(format!("screencast response: {err}"))
+            })?;
+        if let Some(token) = response.restore_token() {
+            save_screencast_token(token);
+        }
+        let stream = response
+            .streams()
+            .first()
+            .ok_or_else(|| CaptureError::Backend("screencast returned no streams".into()))?;
+        let node_id = stream.pipe_wire_node_id();
+        let pw_fd = proxy
+            .open_pipe_wire_remote(&session)
+            .await
+            .map_err(|err| CaptureError::Backend(format!("open_pipe_wire_remote: {err}")))?;
 
-    use std::os::fd::AsRawFd;
-    let dup_fd = unsafe { libc::dup(pw_fd.as_raw_fd()) };
-    if dup_fd < 0 {
-        return Err(CaptureError::Backend("dup pipewire fd failed".into()));
-    }
-    let dup_owned = unsafe { OwnedFd::from_raw_fd(dup_fd) };
-    let flags = unsafe { libc::fcntl(dup_fd, libc::F_GETFD) };
-    if flags >= 0 {
-        unsafe { libc::fcntl(dup_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) };
-    }
+        use std::os::fd::AsRawFd;
+        let dup_fd = unsafe { libc::dup(pw_fd.as_raw_fd()) };
+        if dup_fd < 0 {
+            return Err(CaptureError::Backend("dup pipewire fd failed".into()));
+        }
+        let dup_owned = unsafe { OwnedFd::from_raw_fd(dup_fd) };
+        let flags = unsafe { libc::fcntl(dup_fd, libc::F_GETFD) };
+        if flags >= 0 {
+            unsafe { libc::fcntl(dup_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) };
+        }
 
-    let output = Command::new("gst-launch-1.0")
-        .args([
+        let mut cmd = Command::new("gst-launch-1.0");
+        cmd.args([
             "-q",
             "pipewiresrc",
             &format!("fd={dup_fd}"),
@@ -1863,24 +2144,57 @@ async fn capture_portal_screencast(monitor: &MonitorInfo) -> Result<CapturedFram
             "!",
             "fdsink",
             "fd=1",
-        ])
-        .output()
-        .map_err(|err| CaptureError::Backend(format!("gst-launch-1.0: {err}")))?;
-    drop(dup_owned);
-    let _ = session.close().await;
+        ]);
+        let stdout = run_command_bounded(&mut cmd, GST_TIMEOUT, MAX_CAPTURE_BYTES)
+            .map_err(|err| CaptureError::Backend(format!("gst-launch-1.0: {err}")))?;
+        drop(dup_owned);
 
-    if !output.status.success() || output.stdout.is_empty() {
-        return Err(CaptureError::Backend(
-            "gst-launch-1.0 produced no PNG frame".into(),
-        ));
+        if stdout.is_empty() {
+            return Err(CaptureError::Backend(
+                "gst-launch-1.0 produced no PNG frame".into(),
+            ));
+        }
+        let image = decode_image_bytes(&stdout).map_err(CaptureError::Backend)?;
+        Ok(rgba_to_bgra_frame(
+            &image.rgba,
+            image.width,
+            image.height,
+            monitor,
+        ))
     }
-    let image = decode_image_bytes(&output.stdout).map_err(CaptureError::Backend)?;
-    Ok(rgba_to_bgra_frame(
-        &image.rgba,
-        image.width,
-        image.height,
-        monitor,
-    ))
+    .await;
+    // Always close the portal session even on early error returns.
+    let _ = session.close().await;
+    result
+}
+
+fn crop_rgba_to_monitor(
+    rgba: &[u8],
+    img_w: u32,
+    img_h: u32,
+    bounds: iris_core::geometry::RectI,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let crop_x = bounds.x.max(0) as u32;
+    let crop_y = bounds.y.max(0) as u32;
+    let crop_w = bounds.width_u32();
+    let crop_h = bounds.height_u32();
+    if (img_w > crop_w || img_h > crop_h)
+        && crop_w > 0
+        && crop_h > 0
+        && crop_x.saturating_add(crop_w) <= img_w
+        && crop_y.saturating_add(crop_h) <= img_h
+    {
+        let mut cropped = vec![0u8; crop_w as usize * crop_h as usize * 4];
+        let row_bytes = crop_w as usize * 4;
+        for row in 0..crop_h as usize {
+            let src_start = ((crop_y as usize + row) * img_w as usize + crop_x as usize) * 4;
+            let dst_start = row * row_bytes;
+            cropped[dst_start..dst_start + row_bytes]
+                .copy_from_slice(&rgba[src_start..src_start + row_bytes]);
+        }
+        return Some((crop_w, crop_h, cropped));
+    }
+    None
 }
 
 async fn capture_portal_screenshot(monitor: &MonitorInfo) -> Result<CapturedFrame, CaptureError> {
@@ -1903,25 +2217,10 @@ async fn capture_portal_screenshot(monitor: &MonitorInfo) -> Result<CapturedFram
     let _ = std::fs::remove_file(&path);
     let image = decode_image_bytes(&bytes).map_err(CaptureError::Backend)?;
 
-    let bounds = monitor.bounds_phys;
-    let crop_x = bounds.x.max(0) as u32;
-    let crop_y = bounds.y.max(0) as u32;
-    let crop_w = bounds.width_u32();
-    let crop_h = bounds.height_u32();
-    if image.width > crop_w
-        && image.height >= crop_h
-        && crop_x + crop_w <= image.width
-        && crop_y + crop_h <= image.height
+    if let Some((w, h, cropped)) =
+        crop_rgba_to_monitor(&image.rgba, image.width, image.height, monitor.bounds_phys)
     {
-        let mut cropped = vec![0u8; crop_w as usize * crop_h as usize * 4];
-        for row in 0..crop_h as usize {
-            let src_start = ((crop_y as usize + row) * image.width as usize + crop_x as usize) * 4;
-            let dst_start = row * crop_w as usize * 4;
-            let len = crop_w as usize * 4;
-            cropped[dst_start..dst_start + len]
-                .copy_from_slice(&image.rgba[src_start..src_start + len]);
-        }
-        return Ok(rgba_to_bgra_frame(&cropped, crop_w, crop_h, monitor));
+        return Ok(rgba_to_bgra_frame(&cropped, w, h, monitor));
     }
     Ok(rgba_to_bgra_frame(
         &image.rgba,
@@ -2021,5 +2320,31 @@ mod tests {
         assert_eq!((w, h), (1, 2));
         assert_eq!(&rot[0..4], &[40, 50, 60, 255]);
         assert_eq!(&rot[4..8], &[10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn crops_vertically_stacked_equal_width_portal_screenshot() {
+        // Two 2x2 monitors stacked vertically => 2x4 combined RGBA image.
+        let mut img = vec![0u8; 2 * 4 * 4];
+        // Bottom monitor starts at row 2: fill first pixel with red.
+        let bottom_px = (2 * 2) * 4;
+        img[bottom_px..bottom_px + 4].copy_from_slice(&[200, 10, 20, 255]);
+        let (w, h, cropped) =
+            crop_rgba_to_monitor(&img, 2, 4, iris_core::geometry::RectI::new(0, 2, 2, 2)).unwrap();
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(&cropped[0..4], &[200, 10, 20, 255]);
+
+        // Exact-size image does not crop.
+        assert!(
+            crop_rgba_to_monitor(&img, 2, 4, iris_core::geometry::RectI::new(0, 0, 2, 4)).is_none()
+        );
+    }
+
+    #[test]
+    fn run_command_bounded_kills_timed_out_child() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 5"]);
+        let err = run_command_bounded(&mut cmd, Duration::from_millis(80), 1024).unwrap_err();
+        assert!(err.contains("timed out"), "unexpected error: {err}");
     }
 }

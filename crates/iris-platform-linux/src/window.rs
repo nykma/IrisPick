@@ -231,6 +231,10 @@ impl WindowOps for LinuxWindowOps {
     }
 
     fn pin_window_scale(&self) -> f64 {
+        // Clear any stale target from a previous pin before resolving this one.
+        *PENDING_PIN_POS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         crate::display::monitor_at_pointer()
             .or_else(|| crate::display::monitors().into_iter().next())
             .map(|monitor| f64::from(monitor.scale))

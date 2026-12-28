@@ -49,10 +49,10 @@ IrisPick 会自动检测当前运行的合成器/WM，并启用对应的原生�
 
 | WM | 抓屏协议 | 零拷贝 | 活动屏幕 / 光标 | 元素框选 | 贴图自动浮动与定位 |
 | --- | --- | --- | --- | --- | --- |
-| **Niri** | `ext-image-copy-capture-v1` | Vulkan DMA-BUF | `FocusedOutput` | 滚动布局窗口 | 自动浮动 + 精准移动 |
+| **Niri** | `ext-image-copy-capture-v1` | Vulkan DMA-BUF | `FocusedOutput`（仅屏幕） | 滚动布局窗口（新版 Niri） | 自动浮动 + 精准移动 |
 | **Hyprland** | `wlr-screencopy` | Vulkan DMA-BUF | `j/cursorpos` | 窗口 + Layer | `windowrulev2` + 移动 |
-| **Sway** | `ext` / `wlr-screencopy` | Vulkan DMA-BUF | `GET_OUTPUTS` | 窗口 + 分屏容器 | `for_window` + 移动 |
-| **KWin (KDE)** | `ScreenShot2` → Portal | Portal 回退 | KWin 脚本光标 | KWin 堆叠顺序 | `keepAbove` / 移动 |
+| **Sway** | `ext` / `wlr-screencopy` | Vulkan DMA-BUF | `GET_OUTPUTS`（仅屏幕） | 窗口 + 分屏容器 | `for_window` + 逻辑坐标移动 |
+| **KWin (KDE)** | `ScreenShot2` → Portal | Portal 回退 | KWin 脚本光标 | 当前桌面/活动窗口 | `keepAbove` / 移动 |
 | **其他 Wayland** | `xdg-desktop-portal` | CPU 回退 | 主屏幕 | 手动框选 | 依赖用户窗口规则 |
 
 - **NixOS（Home Manager）：** 引入 `inputs.irispick.homeManagerModules.default` 并设置 `services.irispick.enable = true;`，即可安装自包含包（内置 PP-OCRv6 模型、`.desktop` 和图标）并在 `graphical-session.target` 下常驻用户态 `systemd` 服务。

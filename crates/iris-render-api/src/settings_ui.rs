@@ -327,8 +327,10 @@ impl SettingsUi {
         mut self,
         provider: impl Fn() -> Option<DesktopDiagnostics> + 'static,
     ) -> Self {
-        self.desktop_diagnostics = provider();
-        self.diagnostics_provider = Some(Box::new(provider));
+        if let Some(diag) = provider() {
+            self.desktop_diagnostics = Some(diag);
+            self.diagnostics_provider = Some(Box::new(provider));
+        }
         self
     }
 
@@ -2769,5 +2771,17 @@ mod tests {
         ui.recording = Some(RecordTarget::Shot(ShotShortcutId::Pin));
         ui.handle_native_key_code(KeyCode::NumpadEnter, true, false);
         assert_eq!(ui.runtime.shot_shortcuts.pin.key, "NumpadEnter");
+    }
+
+    #[test]
+    fn hides_diagnostics_card_when_provider_returns_none() {
+        let ui = SettingsUi::new(
+            RuntimeSettings::default(),
+            HotkeySettings::default(),
+            ToneMapSettings::default(),
+        )
+        .with_diagnostics_provider(|| None);
+        assert!(ui.desktop_diagnostics.is_none());
+        assert!(ui.diagnostics_provider.is_none());
     }
 }

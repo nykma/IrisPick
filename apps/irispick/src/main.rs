@@ -72,6 +72,10 @@ pub(crate) fn about_window_options(event_loop: &ActiveEventLoop) -> SimpleWindow
 #[derive(Parser, Debug)]
 #[command(name = "irispick", version, about = "HDR screenshot / pin tool")]
 struct Args {
+    /// Run in daemon mode: if another instance is already running, exit 0 quietly
+    /// instead of asking it to open a screenshot.
+    #[arg(long)]
+    daemon: bool,
     /// Report adapters, surface formats and HDR display metadata, then exit.
     #[arg(long)]
     hdr_probe: bool,
@@ -385,6 +389,7 @@ fn main() -> anyhow::Result<()> {
         args.synthetic_frame,
         startup_pins,
         args.pin_auto_exit,
+        args.daemon,
     )
 }
 

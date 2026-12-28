@@ -6,7 +6,7 @@ ConditionEnvironment=WAYLAND_DISPLAY
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/irispick
+ExecStart=/usr/bin/irispick --daemon
 Restart=on-failure
 RestartSec=2
 

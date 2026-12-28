@@ -695,6 +695,38 @@ fn find_sway_pin_id(node: &Value, self_pid: u64) -> Option<u64> {
     None
 }
 
+fn sway_logical_from_physical(outputs_json: &str, px: f64, py: f64) -> Option<(i32, i32)> {
+    let outputs: Value = serde_json::from_str(outputs_json).ok()?;
+    for out in outputs.as_array()? {
+        if out.get("active").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let Some(rect) = out.get("rect") else {
+            continue;
+        };
+        let lx = rect.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+        let ly = rect.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+        let lw = rect.get("width").and_then(Value::as_f64).unwrap_or(0.0);
+        let lh = rect.get("height").and_then(Value::as_f64).unwrap_or(0.0);
+        let scale = out
+            .get("scale")
+            .and_then(Value::as_f64)
+            .filter(|s| *s > 0.0)
+            .unwrap_or(1.0);
+        let px0 = (lx * scale).round();
+        let py0 = (ly * scale).round();
+        let pw = (lw * scale).round();
+        let ph = (lh * scale).round();
+        if px >= px0 && px < px0 + pw && py >= py0 && py < py0 + ph {
+            return Some((
+                (lx + (px - px0) / scale).round() as i32,
+                (ly + (py - py0) / scale).round() as i32,
+            ));
+        }
+    }
+    None
+}
+
 fn place_sway_pin(socket: &Path, target_phys: Option<(f64, f64)>) {
     ensure_session_pin_rules();
     let self_pid = u64::from(std::process::id());
@@ -705,11 +737,10 @@ fn place_sway_pin(socket: &Path, target_phys: Option<(f64, f64)>) {
         {
             let mut cmd = format!("[con_id={id}] floating enable, sticky enable, border none");
             if let Some((px, py)) = target_phys {
-                cmd.push_str(&format!(
-                    ", move position {} px {} px",
-                    px.round() as i32,
-                    py.round() as i32
-                ));
+                let (lx, ly) = sway_ipc_request(socket, 3, &[])
+                    .and_then(|outputs| sway_logical_from_physical(&outputs, px, py))
+                    .unwrap_or((px.round() as i32, py.round() as i32));
+                cmd.push_str(&format!(", move position {lx} px {ly} px"));
             }
             let _ = sway_ipc_request(socket, 0, cmd.as_bytes());
             log::debug!("sway: placed pin con_id={id}");
@@ -836,7 +867,17 @@ pub(crate) fn kwin_query_state() -> Option<KWinSnapshot> {
   var out = [];
   for (var i = list.length - 1; i >= 0; --i) {
     var w = list[i];
-    if (!w || w.minimized || w.hidden || w.deleted) continue;
+    if (!w || w.minimized || w.hidden || w.deleted || w.desktopWindow) continue;
+    if (!w.onAllDesktops) {
+      if (Array.isArray(w.desktops) && w.desktops.length > 0 && workspace.currentDesktop) {
+        if (w.desktops.indexOf(workspace.currentDesktop) === -1) continue;
+      } else if (typeof w.desktop === "number" && w.desktop !== -1 && workspace.currentDesktop !== undefined && w.desktop !== workspace.currentDesktop) {
+        continue;
+      }
+    }
+    if (Array.isArray(w.activities) && w.activities.length > 0 && workspace.currentActivity) {
+      if (w.activities.indexOf(workspace.currentActivity) === -1) continue;
+    }
     var g = w.frameGeometry;
     if (!g || g.width <= 1 || g.height <= 1) continue;
     out.push({
@@ -1076,6 +1117,11 @@ pub fn collect_diagnostics() -> DesktopDiagnostics {
 
     // 2. GPU zero-copy
     let zero_copy_item = match &globals {
+        None => CapabilityItem {
+            name: iris_i18n::t("GPU zero-copy").into(),
+            state: CapabilityState::Unavailable,
+            detail: "no Wayland connection".into(),
+        },
         Some(g)
             if g.linux_dmabuf
                 && (g.ext_image_copy_capture || g.wlr_screencopy_version >= 3)
@@ -1092,7 +1138,7 @@ pub fn collect_diagnostics() -> DesktopDiagnostics {
             state: CapabilityState::Fallback,
             detail: "CPU wl_shm / portal upload".into(),
         },
-        _ => CapabilityItem {
+        Some(_) => CapabilityItem {
             name: iris_i18n::t("GPU zero-copy").into(),
             state: CapabilityState::Unavailable,
             detail: "built without wgpu-backend".into(),
@@ -1102,12 +1148,18 @@ pub fn collect_diagnostics() -> DesktopDiagnostics {
 
     // 3. HDR display metadata
     let hdr_item = match &globals {
+        None => CapabilityItem {
+            name: iris_i18n::t("HDR display metadata").into(),
+            state: CapabilityState::Unavailable,
+            detail: "no Wayland connection".into(),
+        },
         Some(g) if g.wp_color_manager => CapabilityItem {
             name: iris_i18n::t("HDR display metadata").into(),
             state: CapabilityState::Active,
-            detail: "wp-color-management-v1".into(),
+            detail: "wp-color-management-v1 (ExtLinear+sRGB scRGB; PQ/HLG degrades to 8-bit sRGB)"
+                .into(),
         },
-        _ => CapabilityItem {
+        Some(_) => CapabilityItem {
             name: iris_i18n::t("HDR display metadata").into(),
             state: CapabilityState::Unavailable,
             detail: "compositor does not advertise wp_color_manager_v1".into(),
@@ -1129,13 +1181,13 @@ pub fn collect_diagnostics() -> DesktopDiagnostics {
         },
         CompositorKind::Niri => CapabilityItem {
             name: iris_i18n::t("Active monitor & cursor").into(),
-            state: CapabilityState::Active,
-            detail: "Niri FocusedOutput IPC".into(),
+            state: CapabilityState::Fallback,
+            detail: "Niri FocusedOutput IPC (focused monitor only; no global cursor)".into(),
         },
         CompositorKind::Sway => CapabilityItem {
             name: iris_i18n::t("Active monitor & cursor").into(),
-            state: CapabilityState::Active,
-            detail: "Sway GET_OUTPUTS IPC".into(),
+            state: CapabilityState::Fallback,
+            detail: "Sway GET_OUTPUTS IPC (focused monitor only; no global cursor)".into(),
         },
         _ => CapabilityItem {
             name: iris_i18n::t("Active monitor & cursor").into(),
@@ -1147,11 +1199,24 @@ pub fn collect_diagnostics() -> DesktopDiagnostics {
 
     // 5. Element auto-detection
     let element_item = match kind {
-        CompositorKind::Niri => CapabilityItem {
-            name: iris_i18n::t("Element auto-detection").into(),
-            state: CapabilityState::Active,
-            detail: "Niri scrolling-layout windows IPC".into(),
-        },
+        CompositorKind::Niri => {
+            let tiled_ok = niri_socket_path()
+                .and_then(|sock| niri_request(&sock, "\"Windows\"\n"))
+                .and_then(|json| crate::ui_detect::niri_tiled_positions_supported(&json));
+            if tiled_ok == Some(false) {
+                CapabilityItem {
+                    name: iris_i18n::t("Element auto-detection").into(),
+                    state: CapabilityState::Fallback,
+                    detail: "Niri floating windows IPC (tiled view positions unavailable on this Niri release)".into(),
+                }
+            } else {
+                CapabilityItem {
+                    name: iris_i18n::t("Element auto-detection").into(),
+                    state: CapabilityState::Active,
+                    detail: "Niri scrolling-layout & floating windows IPC".into(),
+                }
+            }
+        }
         CompositorKind::Hyprland => CapabilityItem {
             name: iris_i18n::t("Element auto-detection").into(),
             state: CapabilityState::Active,
@@ -1207,12 +1272,17 @@ pub fn collect_diagnostics() -> DesktopDiagnostics {
 
     // 7. Overlay shortcut inhibition
     let inhibit_item = match &globals {
+        None => CapabilityItem {
+            name: iris_i18n::t("Overlay shortcut inhibition").into(),
+            state: CapabilityState::Unavailable,
+            detail: "no Wayland connection".into(),
+        },
         Some(g) if g.keyboard_shortcuts_inhibit => CapabilityItem {
             name: iris_i18n::t("Overlay shortcut inhibition").into(),
             state: CapabilityState::Active,
             detail: "zwp_keyboard_shortcuts_inhibit_manager_v1".into(),
         },
-        _ => CapabilityItem {
+        Some(_) => CapabilityItem {
             name: iris_i18n::t("Overlay shortcut inhibition").into(),
             state: CapabilityState::Unavailable,
             detail: "not advertised by compositor".into(),
@@ -1405,6 +1475,25 @@ mod tests {
         assert_eq!(
             scale_kwin_rect(&monitors, 10.0, 20.0, 800.0, 600.0),
             Some(RectI::new(20, 40, 1600, 1200))
+        );
+    }
+
+    #[test]
+    fn converts_sway_physical_coords_to_logical_on_hidpi() {
+        let outputs = r#"[
+            {"name":"HDMI-A-1","active":true,"scale":1.0,"rect":{"x":0,"y":0,"width":2560,"height":1440}},
+            {"name":"DP-1","active":true,"scale":2.0,"rect":{"x":2560,"y":0,"width":1920,"height":1080}}
+        ]"#;
+        // On DP-1 (scale=2.0), physical x=5120 maps to logical 2560;
+        // physical (5320, 200) -> logical (2660, 100).
+        assert_eq!(
+            sway_logical_from_physical(outputs, 5320.0, 200.0),
+            Some((2660, 100))
+        );
+        // On HDMI-A-1 (scale=1.0), physical (300, 400) -> logical (300, 400).
+        assert_eq!(
+            sway_logical_from_physical(outputs, 300.0, 400.0),
+            Some((300, 400))
         );
     }
 }

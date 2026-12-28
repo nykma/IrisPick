@@ -6,11 +6,12 @@
 //! - `org.freedesktop.portal.GlobalShortcuts` listener (degrades cleanly when
 //!   unavailable or declined)
 
-use std::fs::{File, OpenOptions};
+use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
@@ -35,29 +36,74 @@ pub struct PlatformService {
     ipc_thread: Option<JoinHandle<()>>,
     tray_thread: Option<JoinHandle<()>>,
     shortcut_thread: Option<JoinHandle<()>>,
-    socket_path: PathBuf,
+    socket_path: Option<PathBuf>,
 }
 
-fn runtime_ipc_paths_from(runtime_dir: Option<&str>, uid: u32) -> (PathBuf, PathBuf) {
-    let base = runtime_dir
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let prefix = if runtime_dir.is_some_and(|dir| !dir.is_empty()) {
-        "irispick".to_string()
-    } else {
-        format!("irispick-{uid}")
-    };
+fn ensure_private_ipc_dir(dir: &Path, uid: u32) -> Result<(), String> {
+    if !dir.exists() && std::fs::symlink_metadata(dir).is_err() {
+        let mut builder = DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder
+            .create(dir)
+            .map_err(|err| format!("create ipc dir {}: {err}", dir.display()))?;
+    }
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|err| format!("stat ipc dir {}: {err}", dir.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!("ipc dir {} is not a real directory", dir.display()));
+    }
+    if meta.uid() != uid {
+        return Err(format!(
+            "ipc dir {} owned by uid {}, expected {uid}",
+            dir.display(),
+            meta.uid()
+        ));
+    }
+    if (meta.mode() & 0o077) != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|err| format!("chmod ipc dir {}: {err}", dir.display()))?;
+        let recheck = std::fs::symlink_metadata(dir)
+            .map_err(|err| format!("restat ipc dir {}: {err}", dir.display()))?;
+        if (recheck.mode() & 0o077) != 0 {
+            return Err(format!(
+                "ipc dir {} permissions are not private (mode {:o})",
+                dir.display(),
+                recheck.mode()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn runtime_ipc_paths_from(runtime_dir: Option<&str>, uid: u32) -> (PathBuf, PathBuf, bool) {
+    if let Some(dir) = runtime_dir.filter(|dir| !dir.is_empty()) {
+        let base = PathBuf::from(dir);
+        return (
+            base.join("irispick.lock"),
+            base.join("irispick.sock"),
+            false,
+        );
+    }
+    let private_dir = std::env::temp_dir().join(format!("irispick-{uid}"));
     (
-        base.join(format!("{prefix}.lock")),
-        base.join(format!("{prefix}.sock")),
+        private_dir.join("irispick.lock"),
+        private_dir.join("irispick.sock"),
+        true,
     )
 }
 
-fn runtime_ipc_paths() -> (PathBuf, PathBuf) {
+fn runtime_ipc_paths() -> Option<(PathBuf, PathBuf)> {
     let runtime = std::env::var("XDG_RUNTIME_DIR").ok();
     let uid = unsafe { libc::getuid() };
-    runtime_ipc_paths_from(runtime.as_deref(), uid)
+    let (lock, sock, needs_private_dir) = runtime_ipc_paths_from(runtime.as_deref(), uid);
+    if needs_private_dir
+        && let Some(parent) = lock.parent()
+        && let Err(err) = ensure_private_ipc_dir(parent, uid)
+    {
+        log::warn!("refusing insecure fallback IPC directory: {err}");
+        return None;
+    }
+    Some((lock, sock))
 }
 
 fn parse_ipc_command(raw: &str) -> Option<AppEvent> {
@@ -123,7 +169,9 @@ pub fn hotkey_to_xdg_trigger(hotkey: &Hotkey) -> Option<String> {
 /// Acquire the per-user single-instance `flock` lock. Returns `false` when
 /// another resident IrisPick instance is already running.
 pub fn acquire_single_instance() -> bool {
-    let (lock_path, _) = runtime_ipc_paths();
+    let Some((lock_path, _)) = runtime_ipc_paths() else {
+        return true;
+    };
     if let Some(parent) = lock_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -145,7 +193,9 @@ pub fn acquire_single_instance() -> bool {
 
 /// Ask an already-running resident instance to open a screenshot.
 pub fn signal_existing_instance() {
-    let (_, socket_path) = runtime_ipc_paths();
+    let Some((_, socket_path)) = runtime_ipc_paths() else {
+        return;
+    };
     for _ in 0..20 {
         if let Ok(mut stream) = UnixStream::connect(&socket_path)
             && stream.write_all(b"screenshot\n").is_ok()
@@ -339,9 +389,11 @@ impl PlatformService {
         crate::clipboard::RESIDENT_ACTIVE.store(true, Ordering::Release);
         let callback: Callback = Arc::new(on_event);
         let stop = Arc::new(AtomicBool::new(false));
-        let (_, socket_path) = runtime_ipc_paths();
+        let socket_path = runtime_ipc_paths().map(|(_, sock)| sock);
 
-        let ipc_thread = spawn_ipc_listener(socket_path.clone(), stop.clone(), callback.clone());
+        let ipc_thread = socket_path
+            .as_ref()
+            .and_then(|path| spawn_ipc_listener(path.clone(), stop.clone(), callback.clone()));
 
         let (tray_tx, tray_rx) = async_channel::bounded::<TrayCommand>(8);
         let tray_cb = callback.clone();
@@ -405,7 +457,9 @@ impl Drop for PlatformService {
             let _ = tx.try_send(());
         }
         crate::clipboard::RESIDENT_ACTIVE.store(false, Ordering::Release);
-        let _ = std::fs::remove_file(&self.socket_path);
+        if let Some(socket_path) = self.socket_path.take() {
+            let _ = std::fs::remove_file(&socket_path);
+        }
         if let Some(handle) = self.ipc_thread.take() {
             let _ = handle.join();
         }
@@ -424,13 +478,32 @@ mod tests {
 
     #[test]
     fn resolves_runtime_ipc_paths() {
-        let (lock, sock) = runtime_ipc_paths_from(Some("/run/user/1000"), 1000);
+        let (lock, sock, needs_private) = runtime_ipc_paths_from(Some("/run/user/1000"), 1000);
         assert_eq!(lock, PathBuf::from("/run/user/1000/irispick.lock"));
         assert_eq!(sock, PathBuf::from("/run/user/1000/irispick.sock"));
+        assert!(!needs_private);
 
-        let (fallback_lock, fallback_sock) = runtime_ipc_paths_from(None, 42);
-        assert!(fallback_lock.ends_with("irispick-42.lock"));
-        assert!(fallback_sock.ends_with("irispick-42.sock"));
+        let (fallback_lock, fallback_sock, needs_private) = runtime_ipc_paths_from(None, 42);
+        assert!(fallback_lock.ends_with("irispick-42/irispick.lock"));
+        assert!(fallback_sock.ends_with("irispick-42/irispick.sock"));
+        assert!(needs_private);
+    }
+
+    #[test]
+    fn ensures_private_ipc_dir_and_rejects_symlink() {
+        let uid = unsafe { libc::getuid() };
+        let base = std::env::temp_dir().join(format!("irispick-svc-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real_dir = base.join("private");
+        ensure_private_ipc_dir(&real_dir, uid).unwrap();
+        let meta = std::fs::symlink_metadata(&real_dir).unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o700);
+
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real_dir, &link).unwrap();
+        assert!(ensure_private_ipc_dir(&link, uid).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

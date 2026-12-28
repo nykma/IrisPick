@@ -97,7 +97,8 @@ pub fn discover_model_dir(explicit: Option<&Path>) -> Result<PathBuf> {
                 &mut candidates,
                 contents.join("Resources").join("ocr-models").join(MODEL_ID),
             );
-            #[cfg(all(unix, not(target_os = "macos")))]
+            // Unix/Nix prefix layout: <prefix>/bin/irispick -> <prefix>/share/irispick/ocr/...
+            #[cfg(unix)]
             push_unique(
                 &mut candidates,
                 contents
