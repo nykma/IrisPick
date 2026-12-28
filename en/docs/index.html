@@ -164,15 +164,15 @@
                     <td><strong>Niri</strong></td>
                     <td><code>ext-image-copy-capture-v1</code> (fallback <code>wlr-screencopy</code>)</td>
                     <td><span class="doc-badge doc-badge--ok">Vulkan DMA-BUF</span></td>
-                    <td><code>FocusedOutput</code> IPC</td>
-                    <td>Scrolling-layout windows</td>
+                    <td><span class="doc-badge doc-badge--warn">Focused only</span> <code>FocusedOutput</code> IPC (no global cursor)</td>
+                    <td>Scrolling-layout windows (floating-only fallback on older releases)</td>
                     <td><code>MoveWindowToFloating</code> + <code>MoveFloatingWindow</code></td>
                   </tr>
                   <tr>
                     <td><strong>Hyprland</strong></td>
                     <td><code>wlr-screencopy-unstable-v1</code></td>
                     <td><span class="doc-badge doc-badge--ok">Vulkan DMA-BUF (v3)</span></td>
-                    <td><code>j/cursorpos</code> + <code>j/monitors</code></td>
+                    <td><span class="doc-badge doc-badge--ok">Global cursor</span> <code>j/cursorpos</code> + <code>j/monitors</code></td>
                     <td><code>j/clients</code> + <code>j/layers</code></td>
                     <td><code>windowrulev2</code> + <code>movewindowpixel</code></td>
                   </tr>
@@ -180,7 +180,7 @@
                     <td><strong>Sway</strong></td>
                     <td><code>ext-image-copy-capture-v1</code> / <code>wlr-screencopy</code></td>
                     <td><span class="doc-badge doc-badge--ok">Vulkan DMA-BUF</span></td>
-                    <td><code>GET_OUTPUTS</code> IPC</td>
+                    <td><span class="doc-badge doc-badge--warn">Focused only</span> <code>GET_OUTPUTS</code> IPC (no global cursor)</td>
                     <td><code>GET_TREE</code> windows + split containers</td>
                     <td><code>for_window</code> + <code>move position</code></td>
                   </tr>
@@ -188,7 +188,7 @@
                     <td><strong>KDE Plasma (KWin)</strong></td>
                     <td><code>org.kde.KWin.ScreenShot2</code> → Portal</td>
                     <td><span class="doc-badge doc-badge--warn">Portal fallback</span></td>
-                    <td>KWin Scripting <code>workspace.cursorPos</code></td>
+                    <td><span class="doc-badge doc-badge--ok">Global cursor</span> KWin Scripting <code>workspace.cursorPos</code></td>
                     <td>KWin Scripting stacking order</td>
                     <td><code>keepAbove</code> / <code>skipTaskbar</code> / <code>frameGeometry</code></td>
                   </tr>
@@ -214,8 +214,8 @@
                 <p>Communicates directly over <code>$NIRI_SOCKET</code> with no manual <code>window-rule</code> needed in <code>config.kdl</code>.</p>
                 <ul>
                   <li><strong>Capture:</strong> prefers <code>ext-image-copy-capture-v1</code> with Vulkan DMA-BUF import.</li>
-                  <li><strong>Monitor:</strong> queries <code>FocusedOutput</code> to capture the active display immediately.</li>
-                  <li><strong>Detection:</strong> maps scrolling-layout windows from <code>"Windows"</code> for <kbd>Tab</kbd> hover snapping.</li>
+                  <li><strong>Monitor:</strong> queries <code>FocusedOutput</code> for the active display only (no global cursor coordinates; reported as <code>Fallback</code>).</li>
+                  <li><strong>Detection:</strong> maps <code>layout.tile_pos_in_workspace_view</code> for scrolling-layout and floating windows from <code>"Windows"</code> for <kbd>Tab</kbd> hover snapping; on older Niri releases where tiled windows report <code>null</code>, it falls back to floating windows only.</li>
                   <li><strong>Pins:</strong> automatically sends <code>MoveWindowToFloating</code>, <code>MoveWindowToMonitor</code>, and <code>MoveFloatingWindow</code> for <code>io.github.irispick.IrisPick.pin</code>.</li>
                 </ul>
               </div>
@@ -242,7 +242,7 @@
                 <p>Speaks the binary <code>i3-ipc</code> protocol over <code>$SWAYSOCK</code>.</p>
                 <ul>
                   <li><strong>Capture:</strong> prefers <code>ext-image-copy-capture-v1</code> or <code>wlr-screencopy</code> with DMA-BUF zero-copy.</li>
-                  <li><strong>Monitor:</strong> queries <code>GET_OUTPUTS</code> for the focused output.</li>
+                  <li><strong>Monitor:</strong> queries <code>GET_OUTPUTS</code> for the focused output only (no global cursor coordinates; reported as <code>Fallback</code>).</li>
                   <li><strong>Detection:</strong> walks <code>GET_TREE</code> recursively for both leaf windows and split containers.</li>
                   <li><strong>Pins:</strong> applies <code>for_window [app_id="io.github.irispick.IrisPick.pin"] floating enable, sticky enable, border none</code> at runtime and moves each pin to its target position.</li>
                 </ul>
@@ -265,7 +265,7 @@
 
             <h3 id="wm-protocols">Shared Wayland protocols</h3>
             <ul>
-              <li><strong>HDR display metadata:</strong> queried via <code>wp-color-management-v1</code> whenever advertised by the compositor.</li>
+              <li><strong>HDR display metadata:</strong> queried via <code>wp-color-management-v1</code> when advertised. Only <code>ExtLinear</code> transfer with sRGB (or unspecified) primaries enables FP16 linear scRGB; PQ / HLG (HDR10) and wide-gamut (BT.2020 / Display-P3) outputs degrade safely to compositor-tonemapped 8-bit sRGB.</li>
               <li><strong>Shortcut inhibition:</strong> <code>zwp_keyboard_shortcuts_inhibit_manager_v1</code> keeps <kbd>Esc</kbd>, <kbd>Tab</kbd>, and modifier chords routed to the overlay while active.</li>
               <li><strong>Persistent clipboard:</strong> <code>ext-data-control-v1</code> / <code>wlr-data-control-unstable-v1</code> via <code>wl-clipboard-rs</code> (spawning a one-shot helper subprocess when not running as a daemon), with <code>arboard</code> fallback.</li>
               <li><strong>System tray:</strong> <code>org.kde.StatusNotifierItem</code> + <code>com.canonical.dbusmenu</code>.</li>
@@ -351,11 +351,12 @@
             </div>
 
             <p><strong>NixOS without Home Manager:</strong> add <code>inputs.irispick.packages.${pkgs.stdenv.hostPlatform.system}.default</code> to <code>environment.systemPackages</code> and <code>systemd.packages</code>, then run <code>systemctl --user enable --now irispick.service</code>. The Nix derivation patches ELF <code>DT_RUNPATH</code> directly, so no <code>LD_LIBRARY_PATH</code> wrapper is needed.</p>
+            <p><code>irispick.service</code> runs <code>irispick --daemon</code>, which exits quietly with status <code>0</code> if another instance already holds the lock so it does not pop an overlay at login alongside XDG Autostart (which sets <code>X-systemd-skip=true</code>). When <code>irispick.service</code> is installed, the Settings "Launch at login" toggle coordinates directly with <code>systemctl --user</code>.</p>
 
             <h3 id="install-arch">Arch Linux (AUR / <code>makepkg</code>)</h3>
             <p>A VCS <code>PKGBUILD</code> (<code>irispick-git</code>, <code>x86_64</code> and <code>aarch64</code>) lives at <code>packaging/aur/PKGBUILD</code>.</p>
             <ul>
-              <li><strong>Runtime dependencies (<code>depends</code>):</strong> <code>gcc-libs</code>, <code>glibc</code>, <code>wayland</code>, <code>libxkbcommon</code>, <code>vulkan-icd-loader</code>, <code>fontconfig</code>, <code>hicolor-icon-theme</code></li>
+              <li><strong>Runtime dependencies (<code>depends</code>):</strong> <code>gcc-libs</code>, <code>glibc</code>, <code>wayland</code>, <code>libxkbcommon</code>, <code>vulkan-icd-loader</code>, <code>libglvnd</code>, <code>libx11</code>, <code>libxcursor</code>, <code>libxi</code>, <code>libxrandr</code>, <code>fontconfig</code>, <code>hicolor-icon-theme</code></li>
               <li><strong>Build dependencies (<code>makedepends</code>):</strong> <code>git</code>, <code>cargo</code>, <code>python</code></li>
               <li><strong>Optional dependencies (<code>optdepends</code>):</strong> <code>xdg-desktop-portal</code> (portal capture and global shortcuts), <code>gst-plugin-pipewire</code> / <code>gst-plugins-base</code> / <code>gst-plugins-good</code> (PipeWire ScreenCast fallback), <code>noto-fonts-cjk</code> (CJK font rendering)</li>
             </ul>
@@ -369,13 +370,13 @@ cd IrisPick/packaging/aur
 makepkg -si
 systemctl --user enable --now irispick.service</code></pre>
             </div>
-            <p><code>makepkg</code> builds the release binary, fetches and verifies the pinned PP-OCRv6 models, and installs the binary, <code>/usr/lib/systemd/user/irispick.service</code>, <code>.desktop</code> entry, icons, models, and licenses under <code>/usr</code>.</p>
+            <p>The <code>PKGBUILD</code> pins the PP-OCRv6 ONNX models and prebuilt <code>ort-sys</code> static archives (<code>x86_64</code> / <code>aarch64</code>) in <code>source=()</code> with SHA-256 checksums so <code>build()</code> runs with <code>CARGO_NET_OFFLINE=true</code>. It installs the release binary, <code>/usr/lib/systemd/user/irispick.service</code> (<code>ExecStart=... --daemon</code>), <code>.desktop</code> entry, icons, models, and licenses under <code>/usr</code>.</p>
           </section>
 
           <!-- Usage -->
           <section class="doc-section" id="usage">
             <h2>Usage, daemon IPC &amp; keybindings</h2>
-            <p>When <code>irispick.service</code> is running, IrisPick holds a single-instance lock at <code>$XDG_RUNTIME_DIR/irispick.lock</code> and listens on <code>$XDG_RUNTIME_DIR/irispick.sock</code>. After closing the overlay, it keeps a 30-second warm window (<code>park_secs</code>) by default so repeat screenshots skip cold startup.</p>
+            <p>When <code>irispick.service</code> is running, IrisPick holds a single-instance lock at <code>$XDG_RUNTIME_DIR/irispick.lock</code> and listens on <code>$XDG_RUNTIME_DIR/irispick.sock</code>. On Wayland, <code>supports_window_parking()</code> is <code>false</code>, so the overlay window closes immediately; <code>park_secs</code> (default 30 seconds; set to <code>0</code> to release immediately) keeps warm GPU state and the capture worker alive between screenshots (hidden window parking applies to Windows and macOS). On standalone compositors, run <code>dbus-update-activation-environment --systemd --all</code> from your startup config so the user systemd unit inherits session variables.</p>
 
             <h3 id="usage-ipc">Daemon &amp; Unix socket IPC commands</h3>
             <p>Running <code>irispick</code> wakes the existing daemon with <code>screenshot</code>; you can also send commands directly with <code>nc -U</code>:</p>
@@ -550,13 +551,13 @@ bindsym Mod1+Shift+3 exec sh -c 'printf "restore-pin\n" | nc -U "$XDG_RUNTIME_DI
             </div>
 
             <h3 id="debug-ui">Strategy 1: Settings diagnostics card</h3>
-            <p>Open <strong>Settings → Advanced</strong> to view <code>session_protocol</code>, <code>compositor</code>, <code>detection_source</code>, and status badges for every runtime capability:</p>
+            <p>Open <strong>Settings → Advanced</strong> to inspect a snapshot captured when Settings opened, showing <code>session_protocol</code>, <code>compositor</code>, <code>detection_source</code>, and status badges for all 9 capabilities (not live-polling):</p>
             <ul>
-              <li><span class="doc-badge doc-badge--ok">Enabled</span> Native protocol or WM-specific enhancement is active.</li>
-              <li><span class="doc-badge doc-badge--warn">Fallback</span> Running through a portable fallback path (e.g. portal capture, CPU upload, or Unix socket IPC only).</li>
-              <li><span class="doc-badge doc-badge--muted">Unavailable</span> Protocol not advertised by the compositor, or feature disabled at build time (e.g. without <code>wgpu-backend</code>).</li>
+              <li><span class="doc-badge doc-badge--ok">Enabled</span> (Chinese UI <code>已启用</code>, CLI <code>[active]</code>): native protocol or WM-specific enhancement is active.</li>
+              <li><span class="doc-badge doc-badge--warn">Fallback</span> (Chinese UI <code>降级回退</code>, CLI <code>[fallback]</code>): running through a portable fallback path (e.g. portal capture, CPU upload, focused-monitor only, or Unix socket IPC only).</li>
+              <li><span class="doc-badge doc-badge--muted">Unavailable</span> (Chinese UI <code>未启用</code>, CLI <code>[unavailable]</code>): protocol not advertised by the compositor, no Wayland connection, or feature disabled at build time (e.g. without <code>wgpu-backend</code>).</li>
             </ul>
-            <p>Use the copy button to export the plain-text report straight into bug reports.</p>
+            <p>The bottom action row provides <strong>Refresh detection</strong> (re-sample) and <strong>Copy debug info</strong> (plain-text report) for bug reports.</p>
 
             <h3 id="debug-probes">Strategy 2: Layered CLI probes</h3>
             <div class="code-block">
@@ -606,7 +607,7 @@ irispick --overlay --synthetic-frame --demo</code></pre>
                   </tr>
                   <tr>
                     <td><code>IRISPICK_DISABLE_GLOBAL_SHORTCUTS</code></td>
-                    <td>any non-empty value</td>
+                    <td>any value (including empty; checked by presence)</td>
                     <td>Skip binding <code>org.freedesktop.portal.GlobalShortcuts</code> when debugging portal hangs or prompts.</td>
                   </tr>
                   <tr>
@@ -655,7 +656,7 @@ RUST_LOG=debug IRISPICK_LINUX_CAPTURE=portal irispick --capture-probe</code></pr
 
               <details>
                 <summary>4. Hotkey does not wake the overlay, or pin windows get tiled</summary>
-                <p>Verify that the Unix socket accepts commands and that <strong>Pin auto-float &amp; placement</strong> reports <span class="doc-badge doc-badge--ok">Enabled</span> in <code>--wm-probe</code>:</p>
+                <p>Verify that the Unix socket accepts commands and that <strong>Pin auto-float &amp; placement</strong> prints <code>[active]</code> in <code>irispick --wm-probe</code>:</p>
                 <div class="code-block">
                   <div class="code-block__head">
                     <span class="code-block__lang">sh</span>
@@ -663,6 +664,9 @@ RUST_LOG=debug IRISPICK_LINUX_CAPTURE=portal irispick --capture-probe</code></pr
                   </div>
                   <pre><code>ls -l "$XDG_RUNTIME_DIR"/irispick.{lock,sock}
 printf 'screenshot\n' | nc -U "$XDG_RUNTIME_DIR/irispick.sock"
+# Trigger a pin from the running daemon (uses current clipboard contents)
+printf 'pin-clipboard\n' | nc -U "$XDG_RUNTIME_DIR/irispick.sock"
+# Standalone pin probe (skips single-instance lock/tray; stop irispick.service first to test full daemon startup)
 irispick --pin-text "pin debug" --pin-auto-exit 3</code></pre>
                 </div>
                 <p>On compositors without built-in enhancements, add floating, borderless, and sticky window rules for <code>app_id</code> <code>io.github.irispick.IrisPick.pin</code>.</p>

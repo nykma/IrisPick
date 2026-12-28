@@ -156,7 +156,7 @@
             <h1>HDR in.<br><span class="hero__accent">Tune it live.</span></h1>
             <p class="hero__lead">IrisPick is a local screenshot workbench built around a live HDR→SDR curve: drag seven tone controls on the frozen frame and watch every change re-map the shot. Configure shortcuts, tool defaults, saving, and performance policy to trade response speed against resource use—with local OCR, QR recognition, annotation, and floating pins in the same overlay.</p>
             <div class="hero__actions">
-              <a class="btn btn--primary btn--lg" data-os-download href="https://github.com/ryans233/IrisPick/releases/latest" target="_blank" rel="noopener">
+              <a class="btn btn--primary btn--lg" data-os-download data-linux-href="docs/index.html#install" href="https://github.com/ryans233/IrisPick/releases/latest" target="_blank" rel="noopener">
                 <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
                 <span data-os-label>Download latest</span>
               </a>
@@ -640,7 +640,7 @@
         <div class="docs-banner reveal">
           <div class="docs-banner__body">
             <p class="eyebrow eyebrow--dark"><span class="eyebrow__rule" aria-hidden="true"></span>NEW · DOCUMENTATION HUB</p>
-            <h3 class="docs-banner__title">Linux / Wayland documentation</h3>
+            <p class="docs-banner__title">Linux / Wayland documentation</p>
             <p class="docs-banner__desc">Automatic compositor detection and enhancements for Niri, Hyprland, Sway, and KDE KWin, installation guides for NixOS (Home Manager) and Arch Linux (AUR / <code>makepkg</code>), daemon IPC and keybindings, and layered Linux debugging strategies.</p>
             <div class="docs-banner__chips">
               <a class="docs-banner__chip" href="docs/index.html#wm">WM support matrix</a>
@@ -775,6 +775,24 @@
               <li><code>IrisPick-&lt;version&gt;-macos-*.dmg</code></li>
               <li>Ad-hoc signed; first open may need confirmation</li>
               <li>PP-OCRv6 small models bundled</li>
+            </ul>
+          </article>
+
+          <article class="dl-card reveal" data-platform="linux">
+            <div class="dl-card__top">
+              <span class="dl-os"><svg class="icon" aria-hidden="true"><use href="#i-terminal"></use></svg></span>
+              <span class="tag">Wayland</span>
+            </div>
+            <h3>Linux (Wayland)</h3>
+            <p>Native enhancements for Niri, Hyprland, Sway, and KDE KWin. Install via NixOS Flake / Home Manager or Arch Linux AUR (<code>makepkg</code>).</p>
+            <a class="btn btn--primary btn--full" href="docs/index.html#install">
+              Linux install guide
+              <svg class="icon" aria-hidden="true"><use href="#i-arrow-right"></use></svg>
+            </a>
+            <ul class="dl-notes">
+              <li>NixOS Flake &amp; Home Manager module</li>
+              <li>Arch Linux PKGBUILD (x86_64 / aarch64)</li>
+              <li>Bundled PP-OCRv6 small models &amp; systemd user unit</li>
             </ul>
           </article>
         </div>

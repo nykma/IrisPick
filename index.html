@@ -156,7 +156,7 @@
             <h1>HDR 进来，<br><span class="hero__accent">实时调好再截。</span></h1>
             <p class="hero__lead">IrisPick 是以 HDR→SDR 实时曲线为核心的本地截图工作台：在冻结画面上边拖边看，7 项影调参数即时重映射。设置细到快捷键、工具样式、保存与性能策略，响应速度和资源占用由你权衡；本地 OCR、二维码识别、标注与悬浮贴图也在同一个覆盖层里。</p>
             <div class="hero__actions">
-              <a class="btn btn--primary btn--lg" data-os-download href="https://github.com/ryans233/IrisPick/releases/latest" target="_blank" rel="noopener">
+              <a class="btn btn--primary btn--lg" data-os-download data-linux-href="docs/index.html#install" href="https://github.com/ryans233/IrisPick/releases/latest" target="_blank" rel="noopener">
                 <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
                 <span data-os-label>下载最新版</span>
               </a>
@@ -640,7 +640,7 @@
         <div class="docs-banner reveal">
           <div class="docs-banner__body">
             <p class="eyebrow eyebrow--dark"><span class="eyebrow__rule" aria-hidden="true"></span>NEW · DOCUMENTATION HUB</p>
-            <h3 class="docs-banner__title">Linux / Wayland 文档专栏</h3>
+            <p class="docs-banner__title">Linux / Wayland 文档专栏</p>
             <p class="docs-banner__desc">涵盖 Niri、Hyprland、Sway 与 KDE KWin 的自动检测与原生增强矩阵，NixOS（Home Manager）与 Arch Linux（AUR / <code>makepkg</code>）安装教程，守护进程 IPC 与快捷键配置，以及分层 Debug 排障策略。</p>
             <div class="docs-banner__chips">
               <a class="docs-banner__chip" href="docs/index.html#wm">WM 适配矩阵</a>
@@ -775,6 +775,24 @@
               <li><code>IrisPick-&lt;version&gt;-macos-*.dmg</code></li>
               <li>发布版为临时签名，首次打开可能需确认</li>
               <li>内置 PP-OCRv6 small 模型</li>
+            </ul>
+          </article>
+
+          <article class="dl-card reveal" data-platform="linux">
+            <div class="dl-card__top">
+              <span class="dl-os"><svg class="icon" aria-hidden="true"><use href="#i-terminal"></use></svg></span>
+              <span class="tag">Wayland</span>
+            </div>
+            <h3>Linux (Wayland)</h3>
+            <p>原生适配 Niri、Hyprland、Sway 与 KDE KWin。通过 NixOS Flake / Home Manager 或 Arch Linux AUR（<code>makepkg</code>）构建安装。</p>
+            <a class="btn btn--primary btn--full" href="docs/index.html#install">
+              查看 Linux 安装指南
+              <svg class="icon" aria-hidden="true"><use href="#i-arrow-right"></use></svg>
+            </a>
+            <ul class="dl-notes">
+              <li>NixOS Flake &amp; Home Manager 模块</li>
+              <li>Arch Linux PKGBUILD (x86_64 / aarch64)</li>
+              <li>内置 PP-OCRv6 small 模型与 systemd 用户服务</li>
             </ul>
           </article>
         </div>

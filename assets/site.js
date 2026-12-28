@@ -11,9 +11,11 @@
 
   function detectOS() {
     const platform = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || "";
+    const ua = navigator.userAgent || "";
     const isTouchMac = /Mac/i.test(platform) && navigator.maxTouchPoints > 1;
     if (/Win/i.test(platform)) return "windows";
     if (/Mac/i.test(platform) && !isTouchMac) return "macos";
+    if (/Linux/i.test(platform) && !/Android/i.test(ua)) return "linux";
     return "other";
   }
 
@@ -585,8 +587,8 @@
   root.dataset.os = os;
 
   const OS_DOWNLOAD = {
-    zh: { windows: "下载 Windows 版", macos: "下载 macOS 版", other: "下载最新版" },
-    en: { windows: "Download for Windows", macos: "Download for macOS", other: "Download latest" },
+    zh: { windows: "下载 Windows 版", macos: "下载 macOS 版", linux: "查看 Linux 安装指南", other: "下载最新版" },
+    en: { windows: "Download for Windows", macos: "Download for macOS", linux: "Linux install guide", other: "Download latest" },
   }[lang];
   const CURRENT_OS_LABEL = lang === "zh" ? "当前系统" : "Your system";
 
@@ -595,6 +597,11 @@
     const text = OS_DOWNLOAD[os] || OS_DOWNLOAD.other;
     if (label) label.textContent = text;
     link.setAttribute("aria-label", text);
+    if (os === "linux" && link.dataset.linuxHref) {
+      link.setAttribute("href", link.dataset.linuxHref);
+      link.removeAttribute("target");
+      link.removeAttribute("rel");
+    }
   });
 
   const currentCard = document.querySelector(`[data-platform="${os}"]`);
@@ -3843,23 +3850,34 @@
       });
     }
 
-    if ("IntersectionObserver" in window) {
-      const visible = new Set();
-      const observer = new IntersectionObserver(
-        (entries) => {
-          entries.forEach((entry) => {
-            if (entry.isIntersecting) visible.add(entry.target.id);
-            else visible.delete(entry.target.id);
-          });
-          const first = targets.find((item) => visible.has(item.id));
-          if (first) setActive(first.id);
-        },
-        { rootMargin: "-18% 0px -65% 0px", threshold: 0 }
-      );
-      targets.forEach((item) => observer.observe(item.el));
+    let ticking = false;
+    function updateActiveToc() {
+      ticking = false;
+      const threshold = 124;
+      let activeId = targets[0].id;
+      const atBottom =
+        window.innerHeight + window.scrollY >=
+        document.documentElement.scrollHeight - 4;
+      if (atBottom) {
+        activeId = targets[targets.length - 1].id;
+      } else {
+        for (const item of targets) {
+          if (item.el.getBoundingClientRect().top <= threshold) {
+            activeId = item.id;
+          }
+        }
+      }
+      setActive(activeId);
     }
-
-    setActive(targets[0].id);
+    function onScrollOrResize() {
+      if (!ticking) {
+        ticking = true;
+        window.requestAnimationFrame(updateActiveToc);
+      }
+    }
+    window.addEventListener("scroll", onScrollOrResize, { passive: true });
+    window.addEventListener("resize", onScrollOrResize, { passive: true });
+    updateActiveToc();
   }
 
   initPerf();

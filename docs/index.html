@@ -164,15 +164,15 @@
                     <td><strong>Niri</strong></td>
                     <td><code>ext-image-copy-capture-v1</code>（回退 <code>wlr-screencopy</code>）</td>
                     <td><span class="doc-badge doc-badge--ok">Vulkan DMA-BUF</span></td>
-                    <td><code>FocusedOutput</code> IPC</td>
-                    <td>滚动布局窗口几何</td>
+                    <td><span class="doc-badge doc-badge--warn">仅焦点屏幕</span> <code>FocusedOutput</code> IPC（无全局光标）</td>
+                    <td>滚动布局窗口几何（旧版无视口坐标时回退仅浮动窗口）</td>
                     <td><code>MoveWindowToFloating</code> + <code>MoveFloatingWindow</code></td>
                   </tr>
                   <tr>
                     <td><strong>Hyprland</strong></td>
                     <td><code>wlr-screencopy-unstable-v1</code></td>
                     <td><span class="doc-badge doc-badge--ok">Vulkan DMA-BUF (v3)</span></td>
-                    <td><code>j/cursorpos</code> + <code>j/monitors</code></td>
+                    <td><span class="doc-badge doc-badge--ok">全局光标</span> <code>j/cursorpos</code> + <code>j/monitors</code></td>
                     <td><code>j/clients</code> + <code>j/layers</code></td>
                     <td><code>windowrulev2</code> + <code>movewindowpixel</code></td>
                   </tr>
@@ -180,7 +180,7 @@
                     <td><strong>Sway</strong></td>
                     <td><code>ext-image-copy-capture-v1</code> / <code>wlr-screencopy</code></td>
                     <td><span class="doc-badge doc-badge--ok">Vulkan DMA-BUF</span></td>
-                    <td><code>GET_OUTPUTS</code> IPC</td>
+                    <td><span class="doc-badge doc-badge--warn">仅焦点屏幕</span> <code>GET_OUTPUTS</code> IPC（无全局光标）</td>
                     <td><code>GET_TREE</code> 窗口与分屏容器</td>
                     <td><code>for_window</code> + <code>move position</code></td>
                   </tr>
@@ -188,7 +188,7 @@
                     <td><strong>KDE Plasma (KWin)</strong></td>
                     <td><code>org.kde.KWin.ScreenShot2</code> → Portal</td>
                     <td><span class="doc-badge doc-badge--warn">Portal 回退</span></td>
-                    <td>KWin Scripting <code>workspace.cursorPos</code></td>
+                    <td><span class="doc-badge doc-badge--ok">全局光标</span> KWin Scripting <code>workspace.cursorPos</code></td>
                     <td>KWin Scripting 堆叠顺序</td>
                     <td><code>keepAbove</code> / <code>skipTaskbar</code> / <code>frameGeometry</code></td>
                   </tr>
@@ -214,8 +214,8 @@
                 <p>通过 <code>$NIRI_SOCKET</code> 通信，无需在 <code>config.kdl</code> 中手写任何贴图 <code>window-rule</code>。</p>
                 <ul>
                   <li><strong>抓屏：</strong>优先 <code>ext-image-copy-capture-v1</code> + Vulkan DMA-BUF 零拷贝导入。</li>
-                  <li><strong>光标屏幕：</strong>查询 <code>FocusedOutput</code>，直接冻结焦点所在显示器。</li>
-                  <li><strong>框选检测：</strong>解析 Niri <code>"Windows"</code> 滚动布局视口坐标，支持 <kbd>Tab</kbd> 悬停框选。</li>
+                  <li><strong>光标屏幕：</strong>查询 <code>FocusedOutput</code>，仅定位当前焦点显示器（无全局光标坐标，诊断面板标记为「降级回退」）。</li>
+                  <li><strong>框选检测：</strong>解析 Niri <code>"Windows"</code> 中的 <code>layout.tile_pos_in_workspace_view</code> 滚动布局与浮动窗口坐标，支持 <kbd>Tab</kbd> 悬停框选；在平铺窗口该字段为 <code>null</code> 的旧版 Niri 上自动降级为仅检测浮动窗口。</li>
                   <li><strong>贴图窗口：</strong>对 <code>io.github.irispick.IrisPick.pin</code> 自动发送 <code>MoveWindowToFloating</code>、<code>MoveWindowToMonitor</code> 与 <code>MoveFloatingWindow</code>。</li>
                 </ul>
               </div>
@@ -242,7 +242,7 @@
                 <p>通过 <code>$SWAYSOCK</code> 使用标准 <code>i3-ipc</code> 二进制协议交互。</p>
                 <ul>
                   <li><strong>抓屏：</strong>优先 <code>ext-image-copy-capture-v1</code> 或 <code>wlr-screencopy</code>，配合 DMA-BUF 零拷贝。</li>
-                  <li><strong>光标屏幕：</strong>查询 <code>GET_OUTPUTS</code> 获取当前焦点输出。</li>
+                  <li><strong>光标屏幕：</strong>查询 <code>GET_OUTPUTS</code> 获取当前焦点输出（无全局光标坐标，诊断面板标记为「降级回退」）。</li>
                   <li><strong>框选检测：</strong>递归解析 <code>GET_TREE</code>，同时识别叶子窗口与分屏容器节点。</li>
                   <li><strong>贴图窗口：</strong>会话内自动下发 <code>for_window [app_id="io.github.irispick.IrisPick.pin"] floating enable, sticky enable, border none</code> 并按目标坐标移动。</li>
                 </ul>
@@ -265,7 +265,7 @@
 
             <h3 id="wm-protocols">通用 Wayland 协议能力</h3>
             <ul>
-              <li><strong>HDR 显示元数据：</strong>当合成器广播 <code>wp-color-management-v1</code> 时自动查询 HDR 色彩元数据。</li>
+              <li><strong>HDR 显示元数据：</strong>当合成器广播 <code>wp-color-management-v1</code> 时自动查询色彩元数据。仅当传输函数为 <code>ExtLinear</code> 且原色为 sRGB（或未指定）时启用 FP16 线性 scRGB；PQ / HLG（HDR10）及 BT.2020 / Display-P3 等广色域输出会安全降级为由合成器色调映射的 8-bit sRGB。</li>
               <li><strong>覆盖层快捷键独占：</strong>借助 <code>zwp_keyboard_shortcuts_inhibit_manager_v1</code>，在截图覆盖层激活时将 <kbd>Esc</kbd>、<kbd>Tab</kbd> 和修饰键组合优先路由给 IrisPick。</li>
               <li><strong>持久剪贴板：</strong>通过 <code>wl-clipboard-rs</code> 使用 <code>ext-data-control-v1</code> 或 <code>wlr-data-control-unstable-v1</code> 持有剪贴板内容（非守护模式自动拉起一次性 helper 子进程保活），不可用时回退至 <code>arboard</code>。</li>
               <li><strong>系统托盘：</strong>支持 <code>org.kde.StatusNotifierItem</code> 与 <code>com.canonical.dbusmenu</code> 菜单协议。</li>
@@ -351,11 +351,12 @@
             </div>
 
             <p><strong>不使用 Home Manager 的 NixOS 用户：</strong>可直接把 <code>inputs.irispick.packages.${pkgs.stdenv.hostPlatform.system}.default</code> 加入 <code>environment.systemPackages</code> 与 <code>systemd.packages</code>，然后以普通用户执行 <code>systemctl --user enable --now irispick.service</code>。Nix 包会自动修补 ELF <code>DT_RUNPATH</code>，无需额外 <code>LD_LIBRARY_PATH</code> 包装脚本。</p>
+            <p><code>irispick.service</code> 以 <code>irispick --daemon</code> 启动：如果已有实例持有单实例锁则静默退出（退出码 <code>0</code>），避免与 XDG Autostart（含 <code>X-systemd-skip=true</code>）同时启动时误弹截图覆盖层。当系统已安装 <code>irispick.service</code> 时，设置页的「开机启动」开关会联动 <code>systemctl --user</code>。</p>
 
             <h3 id="install-arch">Arch Linux（AUR / <code>makepkg</code>）</h3>
             <p>仓库在 <code>packaging/aur/PKGBUILD</code> 中提供了 VCS 包定义 <code>irispick-git</code>（支持 <code>x86_64</code> 与 <code>aarch64</code>）。</p>
             <ul>
-              <li><strong>运行时依赖（<code>depends</code>）：</strong><code>gcc-libs</code>、<code>glibc</code>、<code>wayland</code>、<code>libxkbcommon</code>、<code>vulkan-icd-loader</code>、<code>fontconfig</code>、<code>hicolor-icon-theme</code></li>
+              <li><strong>运行时依赖（<code>depends</code>）：</strong><code>gcc-libs</code>、<code>glibc</code>、<code>wayland</code>、<code>libxkbcommon</code>、<code>vulkan-icd-loader</code>、<code>libglvnd</code>、<code>libx11</code>、<code>libxcursor</code>、<code>libxi</code>、<code>libxrandr</code>、<code>fontconfig</code>、<code>hicolor-icon-theme</code></li>
               <li><strong>构建依赖（<code>makedepends</code>）：</strong><code>git</code>、<code>cargo</code>、<code>python</code></li>
               <li><strong>可选依赖（<code>optdepends</code>）：</strong><code>xdg-desktop-portal</code>（Portal 抓屏与全局快捷键）、<code>gst-plugin-pipewire</code> / <code>gst-plugins-base</code> / <code>gst-plugins-good</code>（PipeWire 抓屏回退）、<code>noto-fonts-cjk</code>（CJK 字体渲染）</li>
             </ul>
@@ -369,13 +370,13 @@ cd IrisPick/packaging/aur
 makepkg -si
 systemctl --user enable --now irispick.service</code></pre>
             </div>
-            <p><code>makepkg</code> 会自动执行 release 编译、下载并校验固定的 PP-OCRv6 模型，并将二进制、<code>/usr/lib/systemd/user/irispick.service</code>、<code>.desktop</code> 文件、图标、模型与许可证安装至 <code>/usr</code>。</p>
+            <p><code>PKGBUILD</code> 已在 <code>source=()</code> 中固定 PP-OCRv6 ONNX 模型及 <code>x86_64</code> / <code>aarch64</code> 预编译 <code>ort-sys</code> 静态库与 SHA-256 校验值；<code>build()</code> 使用 <code>CARGO_NET_OFFLINE=true</code> 离线编译，并将二进制、<code>/usr/lib/systemd/user/irispick.service</code>（<code>ExecStart=... --daemon</code>）、<code>.desktop</code> 文件、图标、模型与许可证安装至 <code>/usr</code>。</p>
           </section>
 
           <!-- Usage -->
           <section class="doc-section" id="usage">
             <h2>运行、IPC 命令与 WM 快捷键</h2>
-            <p>启用 <code>irispick.service</code> 后，IrisPick 会持有单实例文件锁 <code>$XDG_RUNTIME_DIR/irispick.lock</code> 并监听 <code>$XDG_RUNTIME_DIR/irispick.sock</code>。关闭覆盖层后默认保留 30 秒热窗口（<code>park_secs</code>），因此再次唤起截图可以跳过大部分冷启动开销。</p>
+            <p>启用 <code>irispick.service</code> 后，IrisPick 会持有单实例文件锁 <code>$XDG_RUNTIME_DIR/irispick.lock</code> 并监听 <code>$XDG_RUNTIME_DIR/irispick.sock</code>。在 Wayland 上 <code>supports_window_parking()</code> 为 <code>false</code>，关闭覆盖层后会立即销毁窗口；<code>park_secs</code>（默认 30 秒，设为 <code>0</code> 时立即释放）只用于保留预热 GPU 状态与抓屏工作线程（隐藏常驻窗口仅适用于 Windows / macOS）。独立合成器请在启动配置中执行 <code>dbus-update-activation-environment --systemd --all</code>，以便用户态 <code>systemd</code> 服务拿到会话环境变量。</p>
 
             <h3 id="usage-ipc">守护进程与 Unix Socket IPC 命令</h3>
             <p>在守护进程运行时直接运行 <code>irispick</code>，会自动向 socket 发送 <code>screenshot</code> 唤醒现有实例；也可以通过 <code>nc -U</code> 或任意脚本发送以下命令：</p>
@@ -550,13 +551,13 @@ bindsym Mod1+Shift+3 exec sh -c 'printf "restore-pin\n" | nc -U "$XDG_RUNTIME_DI
             </div>
 
             <h3 id="debug-ui">策略一：设置页诊断面板</h3>
-            <p>打开 <strong>设置 → 高级</strong>，诊断卡片会实时列出 <code>session_protocol</code>、<code>compositor</code>、<code>detection_source</code> 以及全部 9 项能力的状态徽章：</p>
+            <p>打开 <strong>设置 → 高级</strong>，诊断卡片会在打开设置窗口时抓取一次快照，展示 <code>session_protocol</code>、<code>compositor</code>、<code>detection_source</code> 以及全部 9 项能力的状态徽章（非实时轮询）：</p>
             <ul>
-              <li><span class="doc-badge doc-badge--ok">Enabled</span> 原生协议或对应 WM 增强路径已生效。</li>
-              <li><span class="doc-badge doc-badge--warn">Fallback</span> 当前正通过便携回退路径运行（例如 Portal 抓屏、CPU 上传或仅 Unix Socket IPC）。</li>
-              <li><span class="doc-badge doc-badge--muted">Unavailable</span> 当前合成器未广播该协议，或构建时未启用相应特性（如 <code>wgpu-backend</code>）。</li>
+              <li><span class="doc-badge doc-badge--ok">已启用</span>（英文界面 <code>Enabled</code>，CLI <code>[active]</code>）：原生协议或对应 WM 增强路径已生效。</li>
+              <li><span class="doc-badge doc-badge--warn">降级回退</span>（英文界面 <code>Fallback</code>，CLI <code>[fallback]</code>）：当前正通过便携回退路径运行（例如 Portal 抓屏、CPU 上传或仅焦点屏幕/Unix Socket IPC）。</li>
+              <li><span class="doc-badge doc-badge--muted">未启用</span>（英文界面 <code>Unavailable</code>，CLI <code>[unavailable]</code>）：当前合成器未广播该协议，无 Wayland 连接，或构建时未启用相应特性（如 <code>wgpu-backend</code>）。</li>
             </ul>
-            <p>卡片右上角提供一键复制纯文本诊断报告按钮，提交 Issue 时可直接粘贴。</p>
+            <p>卡片底部操作栏提供 <strong>刷新检测</strong>（重新采样）与 <strong>复制诊断信息</strong>（纯文本报告）按钮，提交 Issue 时可直接粘贴。</p>
 
             <h3 id="debug-probes">策略二：命令行探针（无需启动托盘）</h3>
             <div class="code-block">
@@ -606,7 +607,7 @@ irispick --overlay --synthetic-frame --demo</code></pre>
                   </tr>
                   <tr>
                     <td><code>IRISPICK_DISABLE_GLOBAL_SHORTCUTS</code></td>
-                    <td>任意非空值</td>
+                    <td>任意值（含空值，按变量是否存在判断）</td>
                     <td>跳过绑定 <code>org.freedesktop.portal.GlobalShortcuts</code>，排查部分桌面 Portal 弹窗或卡顿。</td>
                   </tr>
                   <tr>
@@ -655,7 +656,7 @@ RUST_LOG=debug IRISPICK_LINUX_CAPTURE=portal irispick --capture-probe</code></pr
 
               <details>
                 <summary>4. 快捷键无法唤起截图，或贴图窗口被平铺（没有自动浮动）</summary>
-                <p>先验证守护进程 socket 是否正常响应，并确认 <code>--wm-probe</code> 中的 <strong>Pin auto-float &amp; placement</strong> 为 <span class="doc-badge doc-badge--ok">Enabled</span>：</p>
+                <p>先验证守护进程 socket 是否正常响应，并确认 <code>irispick --wm-probe</code> 中的 <strong>Pin auto-float &amp; placement</strong> 输出 <code>[active]</code>：</p>
                 <div class="code-block">
                   <div class="code-block__head">
                     <span class="code-block__lang">sh</span>
@@ -663,6 +664,9 @@ RUST_LOG=debug IRISPICK_LINUX_CAPTURE=portal irispick --capture-probe</code></pr
                   </div>
                   <pre><code>ls -l "$XDG_RUNTIME_DIR"/irispick.{lock,sock}
 printf 'screenshot\n' | nc -U "$XDG_RUNTIME_DIR/irispick.sock"
+# 向运行中的守护进程直接触发贴图（测试剪贴板内容）
+printf 'pin-clipboard\n' | nc -U "$XDG_RUNTIME_DIR/irispick.sock"
+# 独立贴图探针（跳过单实例锁与托盘；若需测试完整守护进程启动，先执行 systemctl --user stop irispick.service）
 irispick --pin-text "pin debug" --pin-auto-exit 3</code></pre>
                 </div>
                 <p>若在未专项适配的 WM 上使用，请为 <code>app_id</code> 为 <code>io.github.irispick.IrisPick.pin</code> 的窗口添加浮动、无边框与置顶规则。</p>

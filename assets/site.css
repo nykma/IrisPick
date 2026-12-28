@@ -4290,9 +4290,9 @@ code {
 
 .download__cards {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 16px;
-  max-width: 940px;
+  max-width: 1160px;
   margin: 0 auto;
 }
 
@@ -4549,7 +4549,8 @@ code {
   }
 
   .download__cards {
-    max-width: 680px;
+    grid-template-columns: minmax(0, 1fr);
+    max-width: 580px;
   }
 
   .footer__grid {
@@ -5018,6 +5019,8 @@ code {
 .doc-toc {
   position: sticky;
   top: calc(var(--header-h) + 24px);
+  max-height: calc(100vh - var(--header-h) - 48px);
+  overflow-y: auto;
   padding: 18px 16px;
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
@@ -5481,6 +5484,8 @@ code {
 
   .doc-toc {
     position: static;
+    max-height: none;
+    overflow-y: visible;
   }
 
   .doc-toc__list {
