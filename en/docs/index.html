@@ -370,7 +370,7 @@ cd IrisPick/packaging/aur
 makepkg -si
 systemctl --user enable --now irispick.service</code></pre>
             </div>
-            <p>The <code>PKGBUILD</code> pins the PP-OCRv6 ONNX models and prebuilt <code>ort-sys</code> static archives (<code>x86_64</code> / <code>aarch64</code>) in <code>source=()</code> with SHA-256 checksums so <code>build()</code> runs with <code>CARGO_NET_OFFLINE=true</code>. It installs the release binary, <code>/usr/lib/systemd/user/irispick.service</code> (<code>ExecStart=... --daemon</code>), <code>.desktop</code> entry, icons, models, and licenses under <code>/usr</code>.</p>
+            <p>The <code>PKGBUILD</code> pins the PP-OCRv6 ONNX models and prebuilt <code>ort-sys</code> static archives (<code>x86_64</code> / <code>aarch64</code>) in <code>source=()</code> with SHA-256 checksums. <code>source=()</code> and <code>prepare()</code> (<code>cargo fetch --locked</code>) fetch sources and Cargo dependencies; <code>build()</code> and <code>check()</code> then run offline with <code>cargo --frozen</code> and <code>ORT_CACHE_DIR</code> (without exporting <code>CARGO_NET_OFFLINE=true</code>, which would make <code>ort-sys</code> skip linking). It installs the release binary, <code>/usr/lib/systemd/user/irispick.service</code> (<code>ExecStart=... --daemon</code>), <code>.desktop</code> entry, icons, models, and licenses under <code>/usr</code>.</p>
           </section>
 
           <!-- Usage -->

@@ -370,7 +370,7 @@ cd IrisPick/packaging/aur
 makepkg -si
 systemctl --user enable --now irispick.service</code></pre>
             </div>
-            <p><code>PKGBUILD</code> 已在 <code>source=()</code> 中固定 PP-OCRv6 ONNX 模型及 <code>x86_64</code> / <code>aarch64</code> 预编译 <code>ort-sys</code> 静态库与 SHA-256 校验值；<code>build()</code> 使用 <code>CARGO_NET_OFFLINE=true</code> 离线编译，并将二进制、<code>/usr/lib/systemd/user/irispick.service</code>（<code>ExecStart=... --daemon</code>）、<code>.desktop</code> 文件、图标、模型与许可证安装至 <code>/usr</code>。</p>
+            <p><code>PKGBUILD</code> 在 <code>source=()</code> 中固定 PP-OCRv6 ONNX 模型及 <code>x86_64</code> / <code>aarch64</code> 预编译 <code>ort-sys</code> 静态库与 SHA-256 校验值；<code>source=()</code> 与 <code>prepare()</code>（<code>cargo fetch --locked</code>）负责拉取依赖，随后 <code>build()</code> 与 <code>check()</code> 通过 <code>cargo --frozen</code> 和 <code>ORT_CACHE_DIR</code> 离线编译并测试（不再导出 <code>CARGO_NET_OFFLINE=true</code>，避免 <code>ort-sys</code> 跳过静态库链接），最后将二进制、<code>/usr/lib/systemd/user/irispick.service</code>（<code>ExecStart=... --daemon</code>）、<code>.desktop</code> 文件、图标、模型与许可证安装至 <code>/usr</code>。</p>
           </section>
 
           <!-- Usage -->
